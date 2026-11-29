@@ -1,0 +1,682 @@
+use cairo::{Context, ImageSurface};
+use pango::{Alignment, EllipsizeMode, Weight, WrapMode};
+
+use super::{ImageKey, Mode, Picker, Status, Step, View, clipboard::Clip, vault};
+use crate::ui::{color, label, label_lines, picture, round, search_symbol, text_layout};
+
+pub const RADIUS: f64 = 14.0;
+pub(super) const ICON: i32 = 36;
+/// Favicons sit inset on a light tile so dark logos stay visible on the dark card.
+pub(super) const FAVICON: i32 = 26;
+const WIDTH: i32 = 520;
+const PAD: i32 = 12;
+const FIELD: i32 = 50;
+const LIST_Y: i32 = PAD + FIELD + 10;
+const ROW: i32 = 56;
+/// Lists show between this many rows and `MAX_ROWS`, so short lists shrink the card.
+const MIN_ROWS: usize = 3;
+const MAX_ROWS: usize = 8;
+const ROW_PAD: i32 = 14;
+const CLIP_WIDTH: i32 = 960;
+const CLIP_ROW: i32 = 52;
+const CLIP_ROWS: i32 = 9;
+const CLIP_LIST: i32 = 360;
+const BADGE: (i32, i32) = (48, 34);
+const CAPTION: i32 = 30;
+const BUTTON: (i32, i32) = (110, 34);
+const TEXT: u32 = 0xcdd6f4;
+const BRIGHT: u32 = 0xf5f3ff;
+const DIM: u32 = 0xa6adc8;
+const ACCENT: u32 = 0xcba6f7;
+const ERROR: u32 = 0xf38ba8;
+
+type Rect = (i32, i32, i32, i32);
+
+pub(super) struct Card {
+  pub width: i32,
+  height: i32,
+  row: i32,
+  list: Rect,
+  /// The preview beside the clipboard list.
+  pane: Option<Rect>,
+}
+
+impl Card {
+  fn rows(&self) -> usize {
+    (self.list.3 / self.row) as usize
+  }
+}
+
+pub(super) fn card(view: &View) -> Card {
+  if view.mode == Mode::Clipboard {
+    let height = CLIP_ROWS * CLIP_ROW;
+    return Card {
+      width: CLIP_WIDTH,
+      height: LIST_Y + height + PAD,
+      row: CLIP_ROW,
+      list: (PAD, LIST_Y, CLIP_LIST, height),
+      pane: Some((
+        2 * PAD + CLIP_LIST,
+        LIST_Y,
+        CLIP_WIDTH - 3 * PAD - CLIP_LIST,
+        height,
+      )),
+    };
+  }
+  let height = view.matches.len().clamp(MIN_ROWS, MAX_ROWS) as i32 * ROW;
+  Card {
+    width: WIDTH,
+    height: LIST_Y + height + PAD,
+    row: ROW,
+    list: (PAD, LIST_Y, WIDTH - 2 * PAD, height),
+    pane: None,
+  }
+}
+
+/// The card size for the current view, which the picker surface centers.
+pub fn size(picker: &Picker) -> (i32, i32) {
+  picker.view.as_ref().map_or((0, 0), |view| {
+    let card = card(view);
+    (card.width, card.height)
+  })
+}
+
+/// How many rows starting at `offset` fit in the list, at least one.
+pub(super) fn visible(view: &View, offset: usize) -> usize {
+  card(view)
+    .rows()
+    .min(view.matches.len().saturating_sub(offset))
+    .max(1)
+}
+
+/// The largest offset that still fills the list down to the last row.
+pub(super) fn last_offset(view: &View) -> usize {
+  view.matches.len().saturating_sub(card(view).rows())
+}
+
+/// The selection and offset that show row `index` with the least scrolling.
+pub(super) fn reveal(view: &View, index: isize) -> (usize, usize) {
+  let last = view.matches.len().saturating_sub(1);
+  let selected = index.clamp(0, last as isize) as usize;
+  let rows = card(view).rows();
+  let offset = view
+    .offset
+    .min(selected)
+    .max((selected + 1).saturating_sub(rows));
+  (selected, offset.min(last_offset(view)))
+}
+
+pub(super) fn row_at(view: &View, x: f64, y: f64) -> Option<usize> {
+  let card = card(view);
+  let (left, top, width, _) = card.list;
+  if !(f64::from(left)..f64::from(left + width)).contains(&x) || y < f64::from(top) {
+    return None;
+  }
+  let row = view.offset + ((y - f64::from(top)) / f64::from(card.row)) as usize;
+  (row < view.offset + visible(view, view.offset)).then_some(row)
+}
+
+fn device(picker: &Picker, (width, height): (i32, i32)) -> (u32, u32) {
+  let scale = picker.scale.max(1);
+  ((width * scale) as u32, (height * scale) as u32)
+}
+
+fn cached<'a>(picker: &'a Picker, id: u64, size: (i32, i32)) -> Option<&'a ImageSurface> {
+  let (width, height) = device(picker, size);
+  picker.images.get(&(id, width, height))?.as_ref()
+}
+
+/// Where the selected clipboard entry is shown large.
+fn focus_frame(card: &Card) -> Option<Rect> {
+  card.pane.map(|(x, y, w, h)| (x + 14, y + 14, w - 28, h - 28))
+}
+
+fn selected_clip<'a>(picker: &'a Picker, view: &View) -> Option<&'a Clip> {
+  view
+    .matches
+    .get(view.selected)
+    .and_then(|&index| picker.clips.get(index))
+}
+
+/// Clipboard images the picker shows, for the visible rows and the large preview, and the entry
+/// whose full text is shown.
+pub(super) fn previews(
+  picker: &Picker,
+  view: &View,
+) -> (Vec<ImageKey>, Option<ImageKey>, Option<u64>) {
+  let card = card(view);
+  let (width, height) = device(picker, BADGE);
+  let rows = view
+    .matches
+    .iter()
+    .skip(view.offset)
+    .take(visible(view, view.offset))
+    .filter_map(|&index| picker.clips.get(index))
+    .filter(|clip| clip.image.is_some())
+    .map(|clip| (clip.id, width, height))
+    .collect();
+  let (mut focus, mut text) = (None, None);
+  if let Some((_, _, width, height)) = focus_frame(&card)
+    && let Some(clip) = selected_clip(picker, view)
+  {
+    if clip.image.is_some() {
+      let (width, height) = device(picker, (width, height - CAPTION));
+      focus = Some((clip.id, width, height));
+    } else {
+      text = Some(clip.id);
+    }
+  }
+  (rows, focus, text)
+}
+
+/// The top of the wipe buttons, below the centered question.
+fn button_y(card: &Card) -> i32 {
+  LIST_Y + card.list.3 / 2 + 4
+}
+
+fn buttons(width: i32) -> [(i32, &'static str); 2] {
+  [
+    (width / 2 - 6 - BUTTON.0, "Cancel"),
+    (width / 2 + 6, "Wipe"),
+  ]
+}
+
+/// Whether a click landed on the confirming or the cancelling wipe button.
+pub(super) fn wipe_button(view: &View, x: f64, y: f64) -> Option<bool> {
+  let card = card(view);
+  let top = button_y(&card);
+  if !(f64::from(top)..f64::from(top + BUTTON.1)).contains(&y) {
+    return None;
+  }
+  buttons(card.width)
+    .into_iter()
+    .position(|(left, _)| (f64::from(left)..f64::from(left + BUTTON.0)).contains(&x))
+    .map(|index| index == 1)
+}
+
+pub fn paint(cr: &Context, picker: &Picker, opacity: f64) -> cairo::Result<()> {
+  let Some(view) = &picker.view else {
+    return Ok(());
+  };
+  let card = card(view);
+  round(cr, 0, 0, card.width, card.height, RADIUS);
+  color(cr, 0x1e1e2e, opacity);
+  cr.fill()?;
+  cr.save()?;
+  cr.translate(0.5, 0.5);
+  round(cr, 0, 0, card.width - 1, card.height - 1, RADIUS - 0.5);
+  color(cr, ACCENT, 0.25);
+  cr.set_line_width(1.0);
+  cr.stroke()?;
+  cr.restore()?;
+  search_field(cr, view, &card)?;
+  if matches!(view.step, Step::Wipe) {
+    return wipe(cr, &card);
+  }
+  if let Some(prompt) = &view.prompt {
+    color(cr, ERROR, 1.0);
+    message_at(cr, &card, &prompt.error, -30, 2);
+    color(cr, DIM, 1.0);
+    message_at(cr, &card, &prompt.desc, 0, 3);
+  } else if let Status::Failed(error) = &view.status {
+    message(cr, &card, error, ERROR);
+  } else if view.matches.is_empty() {
+    let searching = !view.query.is_empty();
+    let text = match (&view.step, view.mode) {
+      _ if view.status == Status::Unlocking => "Unlocking…",
+      _ if view.status != Status::Ready => "Loading…",
+      (Step::Actions(..), _) => "No matching actions",
+      (_, Mode::Apps) if searching => "No matching applications",
+      (_, Mode::Apps) => "No applications found",
+      (_, Mode::Clipboard) if !picker.clips.is_empty() => "No matching entries",
+      (_, Mode::Clipboard) => "Clipboard history is empty",
+      (_, Mode::Passwords) if !picker.logins.is_empty() => "No matching entries",
+      (_, Mode::Passwords) => "The vault is empty",
+    };
+    message(cr, &card, text, DIM);
+  } else {
+    list(cr, picker, view, &card)?;
+    if let Some((x, y, w, h)) = card.pane {
+      round(cr, x, y, w, h, 10.0);
+      color(cr, 0x313244, 0.45);
+      cr.fill()?;
+      if let (Some(frame), Some(clip)) = (focus_frame(&card), selected_clip(picker, view)) {
+        focus(cr, picker, clip, frame)?;
+      }
+    }
+  }
+  Ok(())
+}
+
+fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
+  let field_width = card.width - 2 * PAD;
+  round(cr, PAD, PAD, field_width, FIELD, 10.0);
+  color(cr, 0x313244, 0.9);
+  cr.fill()?;
+  color(cr, DIM, 1.0);
+  if view.prompt.is_some() {
+    lock_symbol(cr, PAD + 20, PAD + FIELD / 2)?;
+  } else {
+    search_symbol(cr, PAD + 20, PAD + FIELD / 2)?;
+  }
+  let right = PAD + field_width - 14;
+  let (placeholder, text) = match &view.prompt {
+    Some(prompt) => (prompt.prompt.clone(), "•".repeat(prompt.input.chars())),
+    None => (
+      match (&view.step, view.mode) {
+        (Step::Actions(login, ..), _) => format!("Choose an action for {}", login.name),
+        (_, Mode::Apps) => "Search applications".into(),
+        (_, Mode::Clipboard) => "Search clipboard".into(),
+        (_, Mode::Passwords) => "Search passwords".into(),
+      },
+      view.query.clone(),
+    ),
+  };
+  let empty = text.is_empty();
+  let layout = text_layout(
+    cr,
+    if empty { &placeholder } else { &text },
+    16,
+    Weight::Normal,
+  );
+  let (_, extents) = layout.pixel_extents();
+  let x = PAD + 40;
+  let width = right - x;
+  let caret = if empty { 0 } else { extents.width() };
+  let scroll = f64::from((caret - width + 2).max(0));
+  let y = f64::from(PAD + (FIELD - extents.height()) / 2);
+  cr.save()?;
+  cr.rectangle(
+    f64::from(x),
+    f64::from(PAD),
+    f64::from(width),
+    f64::from(FIELD),
+  );
+  cr.clip();
+  color(cr, if empty { DIM } else { TEXT }, 1.0);
+  cr.move_to(f64::from(x) - scroll, y);
+  pangocairo::functions::show_layout(cr, &layout);
+  color(cr, ACCENT, 1.0);
+  cr.rectangle(
+    f64::from(x + caret) - scroll,
+    y + 1.0,
+    1.5,
+    f64::from(extents.height() - 2),
+  );
+  cr.fill()?;
+  cr.restore()
+}
+
+fn message(cr: &Context, card: &Card, text: &str, rgb: u32) {
+  color(cr, rgb, 1.0);
+  message_at(cr, card, text, 0, 3);
+}
+
+/// Centers text in the list area, `offset` pixels below the usual message line.
+fn message_at(cr: &Context, card: &Card, text: &str, offset: i32, lines: i32) {
+  label_lines(
+    cr,
+    text,
+    (
+      PAD + 30,
+      LIST_Y + card.list.3 / 2 - 20 + offset,
+      card.width - 2 * PAD - 60,
+    ),
+    14,
+    Weight::Normal,
+    Alignment::Center,
+    lines,
+  );
+}
+
+fn lock_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
+  let (x, y) = (f64::from(x), f64::from(y));
+  cr.set_line_width(1.45);
+  cr.new_sub_path();
+  cr.arc(x, y - 2.5, 3.2, std::f64::consts::PI, 0.0);
+  cr.line_to(x + 3.2, y);
+  cr.move_to(x - 3.2, y);
+  cr.line_to(x - 3.2, y - 2.5);
+  cr.stroke()?;
+  round(cr, x as i32 - 5, y as i32 - 1, 10, 8, 2.0);
+  cr.fill()
+}
+
+/// Three short lines standing for a text entry.
+fn text_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
+  for (row, width) in [(-4, 12), (0, 12), (4, 8)] {
+    round(cr, x - 6, y + row - 1, width, 2, 1.0);
+  }
+  cr.fill()
+}
+
+fn wipe(cr: &Context, card: &Card) -> cairo::Result<()> {
+  let (width, top) = (card.width, button_y(card));
+  color(cr, BRIGHT, 1.0);
+  label(
+    cr,
+    "Wipe all clipboard history?",
+    (width / 2, top - 56, 0),
+    16,
+    Weight::Semibold,
+    Alignment::Center,
+  );
+  color(cr, DIM, 1.0);
+  label(
+    cr,
+    "Enter wipes and Escape cancels",
+    (width / 2, top - 30, 0),
+    12,
+    Weight::Normal,
+    Alignment::Center,
+  );
+  for (index, (x, name)) in buttons(width).into_iter().enumerate() {
+    let confirm = index == 1;
+    round(cr, x, top, BUTTON.0, BUTTON.1, 8.0);
+    if confirm {
+      color(cr, ERROR, 0.9);
+    } else {
+      color(cr, 0x45475a, 0.78);
+    }
+    cr.fill()?;
+    color(cr, if confirm { 0x1e1e2e } else { TEXT }, 1.0);
+    label(
+      cr,
+      name,
+      (x, top + 8, BUTTON.0),
+      13,
+      Weight::Semibold,
+      Alignment::Center,
+    );
+  }
+  Ok(())
+}
+
+fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Result<()> {
+  let (left, top, width, list_height) = card.list;
+  let height = card.row;
+  let text_x = left + ROW_PAD;
+  let visible = visible(view, view.offset);
+  let mut y = top;
+  for (row, &index) in view
+    .matches
+    .iter()
+    .enumerate()
+    .skip(view.offset)
+    .take(visible)
+  {
+    let selected = row == view.selected;
+    if selected || view.hover == Some(row) {
+      round(cr, left, y, width, height, 10.0);
+      if selected {
+        color(cr, 0x45475a, 0.7);
+      } else {
+        color(cr, 0x313244, 0.55);
+      }
+      cr.fill()?;
+    }
+    let slot = (text_x, y + (height - ICON) / 2);
+    let label_x = text_x + ICON + 12;
+    let text_rect = |x| (x, y, left + width - ROW_PAD - x, height);
+    match (&view.step, view.mode) {
+      (Step::Actions(..), _) => {
+        entry(
+          cr,
+          vault::ACTIONS[index].1,
+          None,
+          text_rect(text_x),
+          (16, selected),
+        );
+      }
+      (_, Mode::Apps) => {
+        let app = &picker.apps[index];
+        let icon = app
+          .icon
+          .as_ref()
+          .and_then(|icon| picker.icons.get(icon))
+          .and_then(Option::as_ref);
+        if let Some(icon) = icon {
+          fit(cr, icon, (slot.0, slot.1, ICON, ICON), 0.0)?;
+        } else {
+          let initial = app
+            .name
+            .chars()
+            .next()
+            .map(String::from)
+            .unwrap_or_default();
+          picture(cr, None, slot.0, slot.1, ICON, &initial)?;
+        }
+        entry(
+          cr,
+          &app.name,
+          app.detail.as_deref(),
+          text_rect(label_x),
+          (16, selected),
+        );
+      }
+      (_, Mode::Clipboard) => {
+        compact(cr, picker, &picker.clips[index], text_rect(text_x), selected)?;
+      }
+      (_, Mode::Passwords) => {
+        let login = &picker.logins[index];
+        round(cr, slot.0, slot.1, ICON, ICON, 6.0);
+        match login
+          .host
+          .as_ref()
+          .and_then(|host| picker.favicons.get(host))
+        {
+          Some(icon) => {
+            color(cr, TEXT, 0.92);
+            cr.fill()?;
+            let inset = (ICON - FAVICON) / 2;
+            fit(
+              cr,
+              icon,
+              (slot.0 + inset, slot.1 + inset, FAVICON, FAVICON),
+              0.0,
+            )?;
+          }
+          None => {
+            color(cr, 0x313244, 1.0);
+            cr.fill()?;
+            color(cr, DIM, 0.8);
+            lock_symbol(cr, slot.0 + ICON / 2, slot.1 + ICON / 2 - 1)?;
+          }
+        }
+        let user = Some(login.user.as_str()).filter(|user| !user.is_empty());
+        entry(cr, &login.name, user, text_rect(label_x), (16, selected));
+      }
+    }
+    y += height;
+  }
+  let total = view.matches.len();
+  if total > visible {
+    let thumb = (list_height * visible as i32 / total as i32).max(24);
+    let last = last_offset(view).max(1);
+    let top = top + (list_height - thumb) * view.offset as i32 / last as i32;
+    round(cr, left + width + 3, top, 3, thumb, 1.5);
+    color(cr, TEXT, 0.25);
+    cr.fill()?;
+  }
+  Ok(())
+}
+
+/// A clipboard row with a small thumbnail or text symbol.
+fn compact(
+  cr: &Context,
+  picker: &Picker,
+  clip: &Clip,
+  (x, y, width, height): Rect,
+  selected: bool,
+) -> cairo::Result<()> {
+  let frame = (x, y + (height - BADGE.1) / 2, BADGE.0, BADGE.1);
+  let rect = (x + BADGE.0 + 12, y, width - BADGE.0 - 12, height);
+  if let Some((kind, size)) = &clip.image {
+    match cached(picker, clip.id, BADGE) {
+      Some(thumbnail) => fit(cr, thumbnail, frame, 4.0)?,
+      None => {
+        round(cr, frame.0, frame.1, frame.2, frame.3, 4.0);
+        color(cr, 0x313244, 0.8);
+        cr.fill()?;
+      }
+    }
+    entry(cr, kind, Some(size), rect, (15, selected));
+  } else {
+    color(cr, DIM, 0.8);
+    text_symbol(cr, frame.0 + frame.2 / 2, frame.1 + frame.3 / 2)?;
+    entry(cr, &clip.text, None, rect, (15, selected));
+  }
+  Ok(())
+}
+
+/// The selected entry shown large, as a sharp image or its full text.
+fn focus(
+  cr: &Context,
+  picker: &Picker,
+  clip: &Clip,
+  (x, y, width, height): Rect,
+) -> cairo::Result<()> {
+  if clip.image.is_none() {
+    let text = picker.texts.get(&clip.id).unwrap_or(&clip.text);
+    paragraph(cr, text, (x + 2, y, width - 4, height));
+    return Ok(());
+  }
+  let size = (width, height - CAPTION);
+  let frame = (x, y, size.0, size.1);
+  // The row thumbnail stands in until the sharp preview is decoded.
+  if let Some(image) = cached(picker, clip.id, size) {
+    sharp(cr, image, frame, 8.0)?;
+  } else if let Some(thumbnail) = cached(picker, clip.id, BADGE) {
+    fit(cr, thumbnail, frame, 8.0)?;
+  }
+  caption(cr, clip, (x, y + height - CAPTION + 8, width), true);
+  Ok(())
+}
+
+fn caption(cr: &Context, clip: &Clip, (x, y, width): (i32, i32, i32), selected: bool) {
+  let Some((kind, size)) = &clip.image else {
+    return;
+  };
+  color(cr, if selected { BRIGHT } else { TEXT }, 1.0);
+  label(cr, kind, (x, y, width), 12, Weight::Normal, Alignment::Left);
+  color(cr, DIM, 1.0);
+  label(
+    cr,
+    size,
+    (x, y, width),
+    12,
+    Weight::Normal,
+    Alignment::Right,
+  );
+}
+
+/// Wrapped multi-line text that keeps its line breaks and ends with an ellipsis when cut off.
+fn paragraph(cr: &Context, text: &str, (x, y, width, height): Rect) {
+  let layout = text_layout(cr, text, 14, Weight::Normal);
+  layout.set_single_paragraph_mode(false);
+  layout.set_width(width * pango::SCALE);
+  layout.set_height(height * pango::SCALE);
+  layout.set_wrap(WrapMode::WordChar);
+  layout.set_ellipsize(EllipsizeMode::End);
+  color(cr, TEXT, 1.0);
+  cr.move_to(f64::from(x), f64::from(y));
+  pangocairo::functions::show_layout(cr, &layout);
+}
+
+fn entry(
+  cr: &Context,
+  title: &str,
+  detail: Option<&str>,
+  (x, y, width, height): Rect,
+  (size, selected): (i32, bool),
+) {
+  let middle = y + height / 2;
+  color(cr, if selected { BRIGHT } else { TEXT }, 1.0);
+  let top = if detail.is_some() {
+    middle - size - 3
+  } else {
+    middle - size * 5 / 8
+  };
+  label(
+    cr,
+    title,
+    (x, top, width),
+    size,
+    Weight::Normal,
+    Alignment::Left,
+  );
+  if let Some(detail) = detail {
+    color(cr, DIM, 1.0);
+    label(
+      cr,
+      detail,
+      (x, middle + 1, width),
+      13,
+      Weight::Normal,
+      Alignment::Left,
+    );
+  }
+}
+
+/// Paints a preview decoded for this frame with one image pixel per device pixel, centered.
+fn sharp(cr: &Context, image: &ImageSurface, frame: Rect, radius: f64) -> cairo::Result<()> {
+  let scale = cr.matrix().xx();
+  let (x, y, width, height) = frame;
+  let (w, h) = (
+    f64::from(image.width()) / scale,
+    f64::from(image.height()) / scale,
+  );
+  if w > f64::from(width) || h > f64::from(height) {
+    return fit(cr, image, frame, radius);
+  }
+  let snap = |start: i32, space: i32, size: f64| {
+    ((f64::from(start) + (f64::from(space) - size) / 2.0) * scale).round() / scale
+  };
+  let (left, top) = (snap(x, width, w), snap(y, height, h));
+  cr.save()?;
+  round(
+    cr,
+    left.round() as i32,
+    top.round() as i32,
+    w.round() as i32,
+    h.round() as i32,
+    radius,
+  );
+  cr.clip();
+  cr.translate(left, top);
+  cr.scale(1.0 / scale, 1.0 / scale);
+  cr.set_source_surface(image, 0.0, 0.0)?;
+  cr.paint()?;
+  cr.restore()
+}
+
+/// Paints an image centered inside a frame without cropping it.
+fn fit(
+  cr: &Context,
+  image: &ImageSurface,
+  (x, y, width, height): Rect,
+  radius: f64,
+) -> cairo::Result<()> {
+  let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+  let scale = (f64::from(width) / w).min(f64::from(height) / h);
+  let (drawn_w, drawn_h) = (w * scale, h * scale);
+  let left = f64::from(x) + (f64::from(width) - drawn_w) / 2.0;
+  let top = f64::from(y) + (f64::from(height) - drawn_h) / 2.0;
+  cr.save()?;
+  if radius > 0.0 {
+    round(
+      cr,
+      left.round() as i32,
+      top.round() as i32,
+      drawn_w.round() as i32,
+      drawn_h.round() as i32,
+      radius,
+    );
+    cr.clip();
+  }
+  cr.translate(left, top);
+  cr.scale(scale, scale);
+  cr.set_source_surface(image, 0.0, 0.0)?;
+  cr.paint()?;
+  cr.restore()
+}
