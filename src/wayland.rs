@@ -1394,6 +1394,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
               bar.dirty = true;
             }
           }
+        } else if let Some(forward) = match raw {
+          xkb::keysyms::KEY_Left | xkb::keysyms::KEY_h | xkb::keysyms::KEY_ISO_Left_Tab => {
+            Some(false)
+          }
+          xkb::keysyms::KEY_Right | xkb::keysyms::KEY_l | xkb::keysyms::KEY_Tab => Some(true),
+          _ => None,
+        } && state.model.borrow_mut().cycle_history_tab(forward)
+        {
+          if let Some(bar) = &mut state.bar {
+            bar.dirty = true;
+          }
         } else if raw == xkb::keysyms::KEY_Home && state.model.borrow_mut().follow_lyrics() {
           if let Some(bar) = &mut state.bar {
             bar.dirty = true;

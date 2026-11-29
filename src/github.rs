@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::media::Art;
 use crate::services::Services;
-use crate::ui::{Notice, image};
+use crate::ui::{Notice, NoticeSection, image};
 
 const SEEN_LIMIT: usize = 250;
 const MIN_INTERVAL: u64 = 60;
@@ -90,6 +90,7 @@ pub fn watch(services: Rc<Services>) {
           ("read".to_owned(), "Mark read".to_owned()),
         ],
         image: update.avatar.and_then(image),
+        section: NoticeSection::Github,
         ..Notice::default()
       };
       let id = update.id.clone();

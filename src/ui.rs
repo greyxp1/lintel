@@ -109,7 +109,30 @@ pub struct Notice {
   pub transient: bool,
   pub resident: bool,
   pub countdown: Option<Countdown>,
+  pub section: NoticeSection,
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoticeSection {
+  Github,
+  Email,
+  #[default]
+  Other,
+}
+
+const NOTICE_SECTIONS: [(NoticeSection, &str); 3] = [
+  (NoticeSection::Github, "GitHub"),
+  (NoticeSection::Email, "Email"),
+  (NoticeSection::Other, "Other"),
+];
+const HISTORY_TAB_X: i32 = PANEL_X + 12;
+const HISTORY_TAB_Y: i32 = PANEL_Y + 6;
+const HISTORY_TAB_HEIGHT: i32 = 30;
+const HISTORY_TOP: i32 = PANEL_Y + 42;
+const HISTORY_TRACK_WIDTH: i32 = PANEL_WIDTH - 24;
+const CLEAR_GAP: i32 = 8;
+const CLEAR_HEIGHT: i32 = 28;
+const CLEAR_PADDING: i32 = 10;
 
 #[derive(Clone)]
 pub struct Countdown {
@@ -352,7 +375,7 @@ pub enum Action {
   ToggleMic,
   ToggleMonitor,
   ToggleDoNotDisturb,
-  ClearNotifications,
+  ClearNotifications(NoticeSection),
   Close(u32),
   PopupHover,
   Invoke(u32, String),
@@ -522,6 +545,7 @@ pub struct Model {
   pub cover_accent: Option<u32>,
   pub picker: crate::picker::Picker,
   offset: usize,
+  history_tab: NoticeSection,
 }
 
 impl Model {
@@ -772,6 +796,20 @@ impl Model {
     if self.panel == Panel::History && panel != Panel::History {
       self.mark_visible_notices_seen();
     }
+    if self.panel != Panel::History
+      && panel == Panel::History
+      && !self.has_unseen(self.history_tab)
+      && let Some((section, _)) = NOTICE_SECTIONS
+        .into_iter()
+        .find(|&(section, _)| self.has_unseen(section))
+        .or_else(|| {
+          NOTICE_SECTIONS
+            .into_iter()
+            .find(|&(section, _)| self.section_notices(section).next().is_some())
+        })
+    {
+      self.history_tab = section;
+    }
     self.panel = panel;
     self.title_scroll.set(None);
     self.row_scroll.set(None);
@@ -806,7 +844,7 @@ impl Model {
 
   fn count(&self) -> usize {
     match self.panel {
-      Panel::History => self.history().count(),
+      Panel::History => self.history_rows().count(),
       Panel::Tray => self.trays.len(),
       Panel::Music => match self.music_tab {
         MusicTab::Playlists => self.playlists.len(),
@@ -857,13 +895,7 @@ impl Model {
         self.lyrics_scrolled = true;
       }
       let offset = if amount > 0.0 {
-        (self.offset + 1).min(self.count().saturating_sub(
-          if self.panel == Panel::Music && self.music_tab == MusicTab::Lyrics {
-            1
-          } else {
-            self.visible_list_rows()
-          },
-        ))
+        (self.offset + 1).min(self.max_offset())
       } else {
         self.offset.saturating_sub(1)
       };
@@ -889,16 +921,77 @@ impl Model {
     self.notices.iter().filter(|notice| !notice.transient)
   }
 
-  fn mark_visible_notices_seen(&mut self) {
-    for notice in self
+  fn section_notices(&self, section: NoticeSection) -> impl Iterator<Item = &Notice> {
+    self
+      .history()
+      .filter(move |notice| notice.section == section)
+  }
+
+  fn has_unseen(&self, section: NoticeSection) -> bool {
+    self.section_notices(section).any(|notice| !notice.seen)
+  }
+
+  /// Returns indices of the active tab's notices, newest first.
+  fn history_rows(&self) -> impl Iterator<Item = usize> {
+    self
       .notices
-      .iter_mut()
-      .filter(|notice| !notice.transient)
-      .skip(self.offset)
+      .iter()
+      .enumerate()
+      .filter(|(_, notice)| !notice.transient && notice.section == self.history_tab)
+      .map(|(index, _)| index)
+  }
+
+  fn visible_history(&self) -> impl Iterator<Item = usize> {
+    self
+      .history_rows()
+      .skip(self.list_offset())
       .take(VISIBLE_ROWS)
-    {
-      notice.seen = true;
+  }
+
+  /// Top of the `Clear` footer below the visible notice rows.
+  fn clear_y(&self) -> i32 {
+    HISTORY_TOP + self.count().min(VISIBLE_ROWS) as i32 * ROW_HEIGHT + CLEAR_GAP
+  }
+
+  /// Yields each history tab's section, name, x and width.
+  fn history_tabs(&self) -> impl Iterator<Item = (NoticeSection, &'static str, i32, i32)> {
+    let count = NOTICE_SECTIONS.len() as i32;
+    NOTICE_SECTIONS
+      .into_iter()
+      .zip(0..)
+      .map(move |((section, name), index)| {
+        let start = index * HISTORY_TRACK_WIDTH / count;
+        let end = (index + 1) * HISTORY_TRACK_WIDTH / count;
+        (section, name, HISTORY_TAB_X + start, end - start)
+      })
+  }
+
+  fn mark_visible_notices_seen(&mut self) {
+    for index in self.visible_history().collect::<Vec<_>>() {
+      self.notices[index].seen = true;
     }
+  }
+
+  fn show_history_tab(&mut self, section: NoticeSection) {
+    if section != self.history_tab {
+      self.mark_visible_notices_seen();
+      self.history_tab = section;
+      self.offset = 0;
+    }
+  }
+
+  pub fn cycle_history_tab(&mut self, forward: bool) -> bool {
+    if self.panel != Panel::History {
+      return false;
+    }
+    let count = NOTICE_SECTIONS.len();
+    let index = NOTICE_SECTIONS
+      .iter()
+      .position(|&(section, _)| section == self.history_tab)
+      .unwrap_or_default();
+    let next = (index + if forward { 1 } else { count - 1 }) % count;
+    self.show_history_tab(NOTICE_SECTIONS[next].0);
+    true
   }
 
   pub fn hover_popup(&mut self, pointer: Option<(f64, f64)>) -> bool {
@@ -1031,9 +1124,9 @@ impl Model {
             self.app_audio_y() + count * ROW_HEIGHT
           }
       }
-      Panel::History | Panel::Tray => {
-        PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT
-      }
+      Panel::History if self.count() > 0 => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
+      Panel::History => HISTORY_TOP + 7 + ROW_HEIGHT,
+      Panel::Tray => PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
     }
   }
 
@@ -1197,10 +1290,12 @@ impl Model {
     }
   }
 
+  fn max_offset(&self) -> usize {
+    self.count().saturating_sub(self.visible_list_rows())
+  }
+
   fn list_offset(&self) -> usize {
-    self
-      .offset
-      .min(self.count().saturating_sub(self.visible_list_rows()))
+    self.offset.min(self.max_offset())
   }
 
   pub fn can_remove_song(&self) -> bool {
@@ -1701,31 +1796,33 @@ impl Model {
       }
       return None;
     }
-    if self.panel == Panel::History
-      && !right
-      && !self.notices.is_empty()
-      && inside(
-        Some((x.into(), y.into())),
-        CLEAR_X,
-        PANEL_Y + 5,
-        CLEAR_WIDTH,
-        26,
-      )
-    {
-      return Some(Action::ClearNotifications);
-    }
-    let row = y - PANEL_Y - 34;
-    if row < 0 {
-      return None;
-    }
-    let row = self.list_offset() + (row / ROW_HEIGHT) as usize;
     match self.panel {
       Panel::History => {
-        let notice = self
-          .notices
-          .iter_mut()
-          .filter(|notice| !notice.transient)
-          .nth(row)?;
+        if (HISTORY_TAB_Y..HISTORY_TAB_Y + HISTORY_TAB_HEIGHT).contains(&y) {
+          if right {
+            return None;
+          }
+          let tab = self
+            .history_tabs()
+            .find(|&(_, _, tab_x, width)| (tab_x..tab_x + width).contains(&x));
+          if let Some((section, ..)) = tab {
+            self.show_history_tab(section);
+          }
+          return None;
+        }
+        let clear_y = self.clear_y();
+        if self.count() > 0 && y >= clear_y {
+          let clear = (HISTORY_TAB_X..HISTORY_TAB_X + HISTORY_TRACK_WIDTH).contains(&x)
+            && y < clear_y + CLEAR_HEIGHT
+            && !right;
+          return clear.then_some(Action::ClearNotifications(self.history_tab));
+        }
+        let row = y - HISTORY_TOP;
+        if row < 0 {
+          return None;
+        }
+        let index = self.visible_history().nth((row / ROW_HEIGHT) as usize)?;
+        let notice = &mut self.notices[index];
         let end = PANEL_X + PANEL_WIDTH - 36 + POPUP_CLOSE_SIZE;
         if right || (end - POPUP_CLOSE_SIZE..end).contains(&x) {
           Some(Action::Close(notice.id))
@@ -1735,7 +1832,13 @@ impl Model {
         }
       }
       Panel::Tray => {
-        let item = self.trays.get(row)?;
+        let row = y - PANEL_Y - 34;
+        if row < 0 {
+          return None;
+        }
+        let item = self
+          .trays
+          .get(self.list_offset() + (row / ROW_HEIGHT) as usize)?;
         Some(Action::Tray(
           item.address.clone(),
           if right || item.menu_only {
@@ -1752,8 +1855,6 @@ impl Model {
 
 const SLIDER_X: i32 = PANEL_X + 135;
 const MONITOR_X: i32 = PANEL_X + PANEL_WIDTH - 40;
-const CLEAR_WIDTH: i32 = 80;
-const CLEAR_X: i32 = PANEL_X + PANEL_WIDTH - CLEAR_WIDTH - 12;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PopupTarget {
   Card,
@@ -3560,37 +3661,100 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     return Ok(());
   }
   if model.panel == Panel::History {
-    label(
+    round(
       cr,
-      "Notifications",
-      (left, PANEL_Y + 10, 115),
-      14,
-      Weight::Semibold,
-      Alignment::Left,
+      HISTORY_TAB_X,
+      HISTORY_TAB_Y,
+      HISTORY_TRACK_WIDTH,
+      HISTORY_TAB_HEIGHT,
+      8.0,
     );
-    if !model.notices.is_empty() {
-      let y = PANEL_Y + 5;
-      let hovered = inside(model.bar_pointer, CLEAR_X, y, CLEAR_WIDTH, 26);
-      round(cr, CLEAR_X, y, CLEAR_WIDTH, 26, 6.0);
-      color(cr, 0xcdd6f4, if hovered { 0.22 } else { 0.11 });
-      cr.fill()?;
-      color(cr, 0xcdd6f4, 1.0);
+    color(cr, 0xcdd6f4, 0.06);
+    cr.fill()?;
+    for (section, name, x, width) in model.history_tabs() {
+      let selected = model.history_tab == section;
+      let hovered = inside(model.bar_pointer, x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
+      if selected || hovered {
+        round(
+          cr,
+          x + 3,
+          HISTORY_TAB_Y + 3,
+          width - 6,
+          HISTORY_TAB_HEIGHT - 6,
+          6.0,
+        );
+        if selected {
+          color(cr, 0xcba6f7, 0.20);
+        } else {
+          color(cr, 0xcdd6f4, 0.07);
+        }
+        cr.fill()?;
+      }
+      let weight = if selected {
+        Weight::Semibold
+      } else {
+        Weight::Normal
+      };
+      let (text_width, text_height) = text_layout(cr, name, 12, weight).pixel_size();
+      color(
+        cr,
+        match (selected, hovered) {
+          (true, _) => 0xcba6f7,
+          (false, true) => 0xcdd6f4,
+          (false, false) => 0xa6adc8,
+        },
+        1.0,
+      );
       label(
         cr,
-        "Clear all",
-        (CLEAR_X, y + 5, CLEAR_WIDTH),
+        name,
+        (x, HISTORY_TAB_Y + (HISTORY_TAB_HEIGHT - text_height) / 2, width),
+        12,
+        weight,
+        Alignment::Center,
+      );
+      if model.has_unseen(section) {
+        color(cr, 0xcba6f7, 1.0);
+        cr.arc(
+          f64::from(x + (width + text_width) / 2 + 6),
+          f64::from(HISTORY_TAB_Y + HISTORY_TAB_HEIGHT / 2),
+          2.5,
+          0.0,
+          std::f64::consts::TAU,
+        );
+        cr.fill()?;
+      }
+    }
+    if model.count() > 0 {
+      let y = model.clear_y();
+      let hovered = inside(
+        model.bar_pointer,
+        HISTORY_TAB_X,
+        y,
+        HISTORY_TRACK_WIDTH,
+        CLEAR_HEIGHT,
+      );
+      round(cr, HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT, 7.0);
+      color(cr, 0xcdd6f4, if hovered { 0.15 } else { 0.07 });
+      cr.fill()?;
+      color(cr, if hovered { 0xcdd6f4 } else { 0xa6adc8 }, 1.0);
+      let text_height = text_layout(cr, "Clear", 12, Weight::Semibold).pixel_size().1;
+      label(
+        cr,
+        "Clear",
+        (
+          HISTORY_TAB_X,
+          y + (CLEAR_HEIGHT - text_height) / 2,
+          HISTORY_TRACK_WIDTH,
+        ),
         12,
         Weight::Semibold,
         Alignment::Center,
       );
     }
-    for (row, notice) in model
-      .history()
-      .skip(model.list_offset())
-      .take(VISIBLE_ROWS)
-      .enumerate()
-    {
-      let y = PANEL_Y + 35 + row as i32 * ROW_HEIGHT;
+    for (row, index) in model.visible_history().enumerate() {
+      let y = HISTORY_TOP + row as i32 * ROW_HEIGHT;
+      let notice = &model.notices[index];
       let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
       let dismiss_y = y + 3;
       let close_hovered = inside(
@@ -3690,19 +3854,34 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
   }
   if model.count() == 0 {
-    color(cr, 0xa6adc8, 1.0);
-    label(
-      cr,
-      if model.panel == Panel::History {
-        "No notifications"
-      } else {
-        "No tray items"
-      },
-      (left, PANEL_Y + 42, PANEL_WIDTH - 24),
-      13,
-      Weight::Normal,
-      Alignment::Left,
-    );
+    if model.panel == Panel::History {
+      let text = "No notifications";
+      let height = text_layout(cr, text, 13, Weight::Normal).pixel_size().1;
+      let top = HISTORY_TAB_Y + HISTORY_TAB_HEIGHT;
+      color(cr, 0xa6adc8, 0.75);
+      label(
+        cr,
+        text,
+        (
+          left,
+          (top + model.panel_bottom() - height) / 2,
+          PANEL_WIDTH - 24,
+        ),
+        13,
+        Weight::Normal,
+        Alignment::Center,
+      );
+    } else {
+      color(cr, 0xa6adc8, 1.0);
+      label(
+        cr,
+        "No tray items",
+        (left, PANEL_Y + 42, PANEL_WIDTH - 24),
+        13,
+        Weight::Normal,
+        Alignment::Left,
+      );
+    }
   }
   Ok(())
 }

@@ -12,7 +12,7 @@ use gio::{Cancellable, DBusCallFlags, DBusConnection, DBusNodeInfo, DBusSignalFl
 
 use crate::media::Art;
 use crate::picker::Mode;
-use crate::ui::{Address, Countdown, Model, Notice, TrayItem, app_icon, image};
+use crate::ui::{Address, Countdown, Model, Notice, NoticeSection, TrayItem, app_icon, image};
 
 const NOTIFY: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
@@ -27,6 +27,65 @@ const SHELL_PATH: &str = "/org/lintel/Shell";
 const HISTORY_LIMIT: usize = 100;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(5500);
 const TRAY_LIMIT: usize = 32;
+
+const MAIL_HOSTS: [&str; 6] = [
+  "mail.google.com",
+  "mail.proton.me",
+  "outlook.live.com",
+  "outlook.office.com",
+  "outlook.office365.com",
+  "fastmail.com",
+];
+const MAIL_CLIENTS: [&str; 7] = [
+  "thunderbird",
+  "betterbird",
+  "geary",
+  "kmail",
+  "evolution",
+  "mailspring",
+  "goimapnotify",
+];
+
+fn notice_section(
+  app: &str,
+  hints: &HashMap<String, Variant>,
+  source: Option<&str>,
+  summary: &str,
+) -> NoticeSection {
+  let host = |domain: &str| {
+    source.is_some_and(|source| {
+      source == domain
+        || source
+          .strip_suffix(domain)
+          .is_some_and(|sub| sub.ends_with('.'))
+    })
+  };
+  if host("github.com") {
+    return NoticeSection::Github;
+  }
+  let hint = |key| {
+    hints
+      .get(key)
+      .and_then(Variant::get::<String>)
+      .unwrap_or_default()
+      .to_lowercase()
+  };
+  let category = hint("category");
+  // Desktop entries are often reverse-DNS IDs such as org.gnome.Geary.
+  let mail_client = [app.to_lowercase(), hint("desktop-entry")]
+    .iter()
+    .any(|name| MAIL_CLIENTS.iter().any(|client| name.contains(client)));
+  if category == "email"
+    || category.starts_with("email.")
+    || MAIL_HOSTS.into_iter().any(host)
+    || mail_client
+    || summary == "New mail"
+  {
+    NoticeSection::Email
+  } else {
+    NoticeSection::Other
+  }
+}
 
 fn notification_image(hints: &HashMap<String, Variant>, icon: &str) -> Option<cairo::ImageSurface> {
   for key in ["image-data", "image_data", "icon_data"] {
@@ -358,10 +417,18 @@ impl Services {
       .map_or((None, text.as_str()), |(source, message)| {
         (Some(source.to_owned()), message)
       });
+    let summary: String = args.child_get::<String>(3).chars().take(256).collect();
+    let section = notice_section(
+      &args.child_get::<String>(0),
+      &hints,
+      source.as_deref(),
+      &summary,
+    );
     let notice = Notice {
-      summary: args.child_get::<String>(3).chars().take(256).collect(),
+      summary,
       body: message.split_whitespace().collect::<Vec<_>>().join(" "),
       source,
+      section,
       actions,
       image: notification_image(&hints, &args.child_get::<String>(2)),
       transient: hints
@@ -523,14 +590,18 @@ impl Services {
     self.finish_notice(id, reason, reason == 2);
   }
 
-  pub fn clear_notifications(self: &Rc<Self>) {
+  pub fn clear_notifications(self: &Rc<Self>, section: NoticeSection) {
     let mut model = self.model.borrow_mut();
-    for notice in model.notices.drain(..) {
+    model.notices.retain(|notice| {
+      if notice.section != section {
+        return true;
+      }
       self.cancel_expiry(notice.id);
       if notice.live {
         self.closed(notice.id, 2);
       }
-    }
+      false
+    });
     model.select(crate::ui::Panel::History);
     drop(model);
     self.hover_popup();
