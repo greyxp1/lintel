@@ -779,7 +779,14 @@ fn run() -> Result<()> {
           Action::PopupHover => services.hover_popup(),
           Action::ToggleDoNotDisturb => services.toggle_do_not_disturb(),
           Action::ClearNotifications(section) => services.clear_notifications(section),
-          Action::Invoke(id, action) => services.invoke(id, &action),
+          Action::Invoke(id, action) => {
+            services.invoke(id, &action);
+            let mut state = model.borrow_mut();
+            if state.panel == Panel::History {
+              state.select(Panel::None);
+              state.bar_visible = false;
+            }
+          }
           Action::Tray(address, method) => services.tray_action(&address, method),
           Action::Picker(command) => pickers.run(command),
         }
