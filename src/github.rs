@@ -1,15 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use gio::glib::{self, MainContext};
 use serde::{Deserialize, Serialize};
 
+use crate::inbox;
 use crate::media::Art;
 use crate::services::Services;
 use crate::ui::{Notice, NoticeSection, image};
@@ -17,7 +16,7 @@ use crate::ui::{Notice, NoticeSection, image};
 const SEEN_LIMIT: usize = 250;
 const MIN_INTERVAL: u64 = 60;
 const MAX_BACKOFF: u64 = 15 * 60;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const PREFIX: &str = "github:";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -31,6 +30,7 @@ struct State {
 #[derive(Deserialize)]
 struct Thread {
   id: String,
+  unread: bool,
   reason: String,
   updated_at: String,
   subject: Subject,
@@ -62,6 +62,14 @@ struct Update {
   body: String,
   links: Links,
   avatar: Option<Art>,
+  unread: bool,
+  popup: bool,
+}
+
+enum Event {
+  Update(Update),
+  /// Keys of every mirrored thread still unread on GitHub.
+  Inbox(HashSet<String>),
 }
 
 #[derive(Clone)]
@@ -71,104 +79,71 @@ struct Links {
 }
 
 pub fn watch(services: Rc<Services>) {
-  let (send, receive) = async_channel::bounded::<Update>(64);
-  let spawned = thread::Builder::new()
-    .name("github".into())
-    .spawn(move || poll(&send));
-  if let Err(error) = spawned {
-    eprintln!("GitHub notifications: {error}");
-    return;
-  }
+  let (send, receive) = async_channel::bounded::<Event>(64);
+  inbox::spawn("github", move || poll(&send));
   MainContext::default().spawn_local(async move {
-    while let Ok(update) = receive.recv().await {
+    while let Ok(event) = receive.recv().await {
+      let update = match event {
+        Event::Update(update) => update,
+        Event::Inbox(keys) => {
+          services.reconcile_local(PREFIX, &keys);
+          continue;
+        }
+      };
       let notice = Notice {
         summary: update.title,
         body: update.body,
         source: Some("github.com".to_owned()),
-        actions: vec![
-          ("default".to_owned(), "Open".to_owned()),
-          ("read".to_owned(), "Mark read".to_owned()),
-        ],
+        actions: vec![("default".to_owned(), "Open".to_owned())],
         image: update.avatar.and_then(image),
+        seen: !update.unread,
         section: NoticeSection::Github,
+        // The thread stays until it is read or marked done on GitHub.
+        resident: true,
+        mirrored: true,
         ..Notice::default()
       };
-      let id = update.id.clone();
       let links = update.links;
-      services.notify_local(format!("github:{id}"), notice, move |action| {
-        let (id, links, open) = (id.clone(), links.clone(), action == "default");
-        let _ = thread::Builder::new()
-          .name("github-action".into())
-          .spawn(move || {
-            if open {
-              open_url(&web_url(&links));
-            }
-            mark_read(&id);
-          });
-      });
+      services.notify_local(
+        format!("{PREFIX}{}", update.id),
+        notice,
+        update.popup,
+        move |_| {
+          let links = links.clone();
+          inbox::spawn("github-open", move || inbox::open_url(&web_url(&links)));
+        },
+      );
     }
   });
-}
-
-fn open_url(url: &str) {
-  if !url.starts_with("https://") {
-    return;
-  }
-  match Command::new("xdg-open")
-    .arg(url)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-  {
-    Ok(mut child) => {
-      let _ = thread::Builder::new()
-        .name("github-open".into())
-        .spawn(move || {
-          let _ = child.wait();
-        });
-    }
-    Err(error) => eprintln!("Open GitHub notification: {error}"),
-  }
 }
 
 fn state_path() -> PathBuf {
   glib::user_state_dir().join("lintel/github-notifications.json")
 }
 
-fn save(state: &State) {
-  use gio::glib::{FileSetContentsFlags, file_set_contents_full};
-  let path = state_path();
-  let result: Result<(), Box<dyn std::error::Error>> = (|| {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let contents = serde_json::to_vec(state)?;
-    file_set_contents_full(&path, &contents, FileSetContentsFlags::CONSISTENT, 0o600)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-  })();
-  if let Err(error) = result {
-    eprintln!("Save GitHub notification state: {error}");
-  }
-}
-
-fn poll(send: &async_channel::Sender<Update>) {
+fn poll(send: &async_channel::Sender<Event>) {
   let mut state = std::fs::read(state_path())
     .ok()
     .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok());
   let mut avatars = HashMap::<String, Option<Art>>::new();
+  // The update time and read state of each thread shown in Lintel, so only changed threads are
+  // sent again.
+  let mut shown = HashMap::<String, (String, bool)>::new();
+  let mut hydrated = false;
   let mut backoff = MIN_INTERVAL;
   let mut last_error = String::new();
   loop {
+    // The first request is unconditional so a restart hydrates the inbox.
+    let cached = state.as_ref().filter(|_| hydrated);
     let delay = match fetch(
-      state
-        .as_ref()
-        .and_then(|state| state.last_modified.as_deref()),
-      state.as_ref().and_then(|state| state.etag.as_deref()),
+      cached.and_then(|state| state.last_modified.as_deref()),
+      cached.and_then(|state| state.etag.as_deref()),
     ) {
       Ok(response) => {
         last_error.clear();
         backoff = MIN_INTERVAL;
         if let Some(threads) = response.threads {
+          hydrated = true;
           let seeded = state.is_some();
           let current = state.get_or_insert_default();
           if !seeded {
@@ -177,8 +152,15 @@ fn poll(send: &async_channel::Sender<Update>) {
               .and_then(|now| now.format("%Y-%m-%dT%H:%M:%SZ").ok())
               .map(|text| text.to_string());
           }
-          // The first poll only seeds the seen threads so the existing backlog stays quiet.
+          // Only unread threads that changed since they were last seen pop up, and the very
+          // first poll keeps the existing backlog quiet.
           for thread in threads.iter().rev() {
+            let unchanged = shown.get(&thread.id).is_some_and(|(updated_at, unread)| {
+              *updated_at == thread.updated_at && *unread == thread.unread
+            });
+            if unchanged {
+              continue;
+            }
             let after_cutoff = current
               .cutoff
               .as_deref()
@@ -187,13 +169,21 @@ fn poll(send: &async_channel::Sender<Update>) {
               .seen
               .get(&thread.id)
               .is_none_or(|seen| *seen < thread.updated_at);
-            if seeded
-              && after_cutoff
-              && changed
-              && send.send_blocking(update(thread, &mut avatars)).is_err()
+            let popup = seeded && thread.unread && after_cutoff && changed;
+            if send
+              .send_blocking(Event::Update(update(thread, popup, &mut avatars)))
+              .is_err()
             {
               return;
             }
+          }
+          shown = threads
+            .iter()
+            .map(|thread| (thread.id.clone(), (thread.updated_at.clone(), thread.unread)))
+            .collect();
+          let inbox = shown.keys().map(|id| format!("{PREFIX}{id}")).collect();
+          if send.send_blocking(Event::Inbox(inbox)).is_err() {
+            return;
           }
           for thread in &threads {
             current
@@ -203,7 +193,7 @@ fn poll(send: &async_channel::Sender<Update>) {
           trim(&mut current.seen);
           current.last_modified = response.last_modified;
           current.etag = response.etag;
-          save(current);
+          inbox::save(&state_path(), current);
         }
         response.interval.max(MIN_INTERVAL)
       }
@@ -231,7 +221,7 @@ fn trim(seen: &mut BTreeMap<String, String>) {
   seen.extend(entries);
 }
 
-fn update(thread: &Thread, avatars: &mut HashMap<String, Option<Art>>) -> Update {
+fn update(thread: &Thread, popup: bool, avatars: &mut HashMap<String, Option<Art>>) -> Update {
   let url = &thread.repository.owner.avatar_url;
   if avatars.len() >= 64 && !avatars.contains_key(url) {
     avatars.clear();
@@ -259,6 +249,8 @@ fn update(thread: &Thread, avatars: &mut HashMap<String, Option<Art>>) -> Update
       repository: thread.repository.html_url.clone(),
     },
     avatar,
+    unread: thread.unread,
+    popup,
   }
 }
 
@@ -269,6 +261,8 @@ struct Response {
   interval: u64,
 }
 
+/// Fetches the newest unread threads, which are `None` when unmodified. Only one page is mirrored
+/// so a large inbox cannot flood the history.
 fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
   let mut args = vec!["api", "--include"];
   let since_header;
@@ -281,6 +275,7 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
     etag_header = format!("If-None-Match: {etag}");
     args.extend(["-H", &etag_header]);
   }
+  // Read threads are skipped because the API cannot tell them apart from done ones.
   args.push("/notifications?per_page=50");
   let output = gh(&args)?;
   let text = String::from_utf8_lossy(&output.stdout);
@@ -311,10 +306,6 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
       headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
   }
-  let interval = headers
-    .get("x-poll-interval")
-    .and_then(|value| value.parse().ok())
-    .unwrap_or(MIN_INTERVAL);
   let threads = match status {
     Some(304) => None,
     Some(200) => Some(
@@ -323,6 +314,10 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
     ),
     _ => return Err(error()),
   };
+  let interval = headers
+    .get("x-poll-interval")
+    .and_then(|value| value.parse().ok())
+    .unwrap_or(MIN_INTERVAL);
   Ok(Response {
     threads,
     last_modified: headers.remove("last-modified"),
@@ -332,25 +327,12 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
 }
 
 fn gh(args: &[&str]) -> Result<Output, String> {
-  let child = Command::new("gh")
+  let mut command = Command::new("gh");
+  command
     .args(args)
     .env("GH_PROMPT_DISABLED", "1")
-    .env("GH_NO_UPDATE_NOTIFIER", "1")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .map_err(|error| format!("gh: {error}"))?;
-  let pid = rustix::process::Pid::from_child(&child);
-  let (send, receive) = mpsc::channel();
-  thread::spawn(move || send.send(child.wait_with_output()));
-  let result = receive.recv_timeout(COMMAND_TIMEOUT).or_else(|_| {
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-    receive.recv()
-  });
-  result
-    .map_err(|_| "gh did not finish".to_owned())?
-    .map_err(|error| format!("gh: {error}"))
+    .env("GH_NO_UPDATE_NOTIFIER", "1");
+  inbox::run(command, None)
 }
 
 fn web_url(links: &Links) -> String {
@@ -378,24 +360,4 @@ fn web_url(links: &Links) -> String {
       format!("https://github.com/{path}")
     })
     .unwrap_or_else(|| links.repository.clone())
-}
-
-fn mark_read(id: &str) {
-  if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
-    match gh(&[
-      "api",
-      "-X",
-      "PATCH",
-      &format!("/notifications/threads/{id}"),
-    ]) {
-      Ok(output) if output.status.success() => {}
-      Ok(output) => {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(line) = stderr.lines().next() {
-          eprintln!("Mark GitHub notification read: {}", line.trim());
-        }
-      }
-      Err(error) => eprintln!("Mark GitHub notification read: {error}"),
-    }
-  }
 }

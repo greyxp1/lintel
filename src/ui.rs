@@ -108,6 +108,8 @@ pub struct Notice {
   pub image: Option<ImageSurface>,
   pub transient: bool,
   pub resident: bool,
+  /// Mirrors an upstream inbox item, which only leaves Lintel once it leaves the inbox.
+  pub mirrored: bool,
   pub countdown: Option<Countdown>,
   pub section: NoticeSection,
 }
@@ -948,6 +950,13 @@ impl Model {
       .take(VISIBLE_ROWS)
   }
 
+  /// Whether the active tab has notices that `Clear` can remove.
+  fn clearable(&self) -> bool {
+    self
+      .history_rows()
+      .any(|index| !self.notices[index].mirrored)
+  }
+
   /// Top of the `Clear` footer below the visible notice rows.
   fn clear_y(&self) -> i32 {
     HISTORY_TOP + self.count().min(VISIBLE_ROWS) as i32 * ROW_HEIGHT + CLEAR_GAP
@@ -1124,8 +1133,8 @@ impl Model {
             self.app_audio_y() + count * ROW_HEIGHT
           }
       }
-      Panel::History if self.count() > 0 => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
-      Panel::History => HISTORY_TOP + 7 + ROW_HEIGHT,
+      Panel::History if self.clearable() => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
+      Panel::History => HISTORY_TOP + 7 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
       Panel::Tray => PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
     }
   }
@@ -1811,7 +1820,7 @@ impl Model {
           return None;
         }
         let clear_y = self.clear_y();
-        if self.count() > 0 && y >= clear_y {
+        if self.clearable() && y >= clear_y {
           let clear = (HISTORY_TAB_X..HISTORY_TAB_X + HISTORY_TRACK_WIDTH).contains(&x)
             && y < clear_y + CLEAR_HEIGHT
             && !right;
@@ -1824,8 +1833,11 @@ impl Model {
         let index = self.visible_history().nth((row / ROW_HEIGHT) as usize)?;
         let notice = &mut self.notices[index];
         let end = PANEL_X + PANEL_WIDTH - 36 + POPUP_CLOSE_SIZE;
-        if right || (end - POPUP_CLOSE_SIZE..end).contains(&x) {
+        let close = right || (end - POPUP_CLOSE_SIZE..end).contains(&x);
+        if close && !notice.mirrored {
           Some(Action::Close(notice.id))
+        } else if right {
+          None
         } else {
           notice.seen = true;
           notice.activate()
@@ -3725,7 +3737,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         cr.fill()?;
       }
     }
-    if model.count() > 0 {
+    if model.clearable() {
       let y = model.clear_y();
       let hovered = inside(
         model.bar_pointer,
@@ -3792,7 +3804,11 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       } else {
         left + 12
       };
-      let text_width = dismiss_x - text_x - 4;
+      let text_width = if notice.mirrored {
+        dismiss_x + POPUP_CLOSE_SIZE - text_x
+      } else {
+        dismiss_x - text_x - 4
+      };
       color(cr, if notice.seen { 0xa6adc8 } else { 0xcdd6f4 }, 1.0);
       label(
         cr,
@@ -3811,7 +3827,9 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         Weight::Normal,
         Alignment::Left,
       );
-      dismissal(cr, dismiss_x, dismiss_y, close_hovered)?;
+      if !notice.mirrored {
+        dismissal(cr, dismiss_x, dismiss_y, close_hovered)?;
+      }
     }
   } else {
     label(

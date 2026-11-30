@@ -1,5 +1,7 @@
 mod audio;
 mod github;
+mod inbox;
+mod mail;
 mod media;
 mod picker;
 mod pinentry;
@@ -35,6 +37,9 @@ Usage: lintel [OPTIONS]
 
 Options:
   --playlist NAME=ID     Pin a YouTube Music playlist (repeatable)
+  --mail ADDRESS         Sync a Gmail inbox using its rbw app password
+  --mail-password-file PATH
+                         Read the Gmail app password from PATH instead of rbw
   -h, --help             Show help";
 
 fn main() -> ExitCode {
@@ -104,6 +109,8 @@ fn run() -> Result<()> {
     return services::toggle_picker(&mode, &search);
   }
   let mut pinned = Vec::new();
+  let mut mail = None;
+  let mut mail_password_file = None;
   while let Some(arg) = args.next() {
     match arg.as_str() {
       "--help" | "-h" => {
@@ -113,6 +120,12 @@ fn run() -> Result<()> {
       "--playlist" => pinned.push(media::Playlist::pin(
         &args.next().ok_or("missing playlist")?,
       )?),
+      "--mail" => mail = Some(args.next().ok_or("missing mail address")?),
+      "--mail-password-file" => {
+        mail_password_file = Some(PathBuf::from(
+          args.next().ok_or("missing mail password file")?,
+        ));
+      }
       _ => return Err(format!("unknown argument {arg}. See lintel --help.").into()),
     }
   }
@@ -141,6 +154,9 @@ fn run() -> Result<()> {
   let refresh: Rc<dyn Fn()> = Rc::new(move || target.draw(true));
   let services = Services::connect(model.clone(), refresh.clone())?;
   github::watch(services.clone());
+  if let Some(email) = mail {
+    mail::watch(services.clone(), email, mail_password_file);
+  }
 
   let socket = Path::new(&runtime).join("yt-music-player/ytmd.sock");
   let (router, route_updates, route_worker) = audio::route_worker();

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::rc::Rc;
@@ -217,7 +217,7 @@ pub struct Services {
   subscriptions: RefCell<Vec<gio::SignalSubscription>>,
 }
 
-/// A live notice produced inside Lintel, whose actions run a handler instead of D-Bus signals.
+/// A live notice produced inside Lintel, whose actions run handlers instead of D-Bus signals.
 struct Local {
   key: String,
   handler: Rc<dyn Fn(&str)>,
@@ -441,22 +441,24 @@ impl Services {
         .unwrap_or(false),
       ..Notice::default()
     };
-    self.insert(replace, notice, duration)
+    self.insert(replace, notice, duration, true)
   }
 
   /// Shows a notice from inside Lintel, replacing the live notice registered under the same key.
+  /// Without `popup` it only joins the history.
   pub fn notify_local(
     self: &Rc<Self>,
     key: String,
     notice: Notice,
+    popup: bool,
     handler: impl Fn(&str) + 'static,
-  ) -> u32 {
+  ) {
     let replace = self
       .local
       .borrow()
       .iter()
       .find_map(|(id, local)| (local.key == key).then_some(*id));
-    let id = self.insert(replace, notice, Some(DEFAULT_TIMEOUT));
+    let id = self.insert(replace, notice, popup.then_some(DEFAULT_TIMEOUT), popup);
     self.local.borrow_mut().insert(
       id,
       Local {
@@ -464,7 +466,30 @@ impl Services {
         handler: Rc::new(handler),
       },
     );
-    id
+  }
+
+  /// Drops inbox notices under `prefix` whose keys are no longer live upstream.
+  pub fn reconcile_local(self: &Rc<Self>, prefix: &str, live: &HashSet<String>) {
+    let mut gone = Vec::new();
+    self.local.borrow_mut().retain(|id, local| {
+      let keep = !local.key.starts_with(prefix) || live.contains(&local.key);
+      if !keep {
+        gone.push(*id);
+      }
+      keep
+    });
+    if gone.is_empty() {
+      return;
+    }
+    for id in &gone {
+      self.cancel_expiry(*id);
+    }
+    self
+      .model
+      .borrow_mut()
+      .notices
+      .retain(|notice| !gone.contains(&notice.id));
+    self.hover_popup();
   }
 
   fn insert(
@@ -472,6 +497,7 @@ impl Services {
     replace: Option<u32>,
     mut notice: Notice,
     duration: Option<Duration>,
+    popup: bool,
   ) -> u32 {
     let mut model = self.model.borrow_mut();
     let id = replace.unwrap_or_else(|| {
@@ -482,12 +508,16 @@ impl Services {
     let mut evicted = None;
     if let Some(index) = model.notices.iter().position(|notice| notice.id == id) {
       model.notices.remove(index);
-    } else if model.notices.len() >= HISTORY_LIMIT {
-      evicted = model.notices.pop_back();
+    } else if !notice.mirrored
+      && model.notices.iter().filter(|n| !n.mirrored).count() >= HISTORY_LIMIT
+    {
+      if let Some(index) = model.notices.iter().rposition(|n| !n.mirrored) {
+        evicted = model.notices.remove(index);
+      }
     }
     notice.id = id;
     notice.live = true;
-    notice.popup = !model.do_not_disturb;
+    notice.popup = popup && !model.do_not_disturb;
     notice.transient &= notice.popup;
     notice.countdown = duration.map(Countdown::new);
     model.notices.push_front(notice);
@@ -587,13 +617,24 @@ impl Services {
   }
 
   pub fn close(self: &Rc<Self>, id: u32, reason: u32) {
-    self.finish_notice(id, reason, reason == 2);
+    let mirrored = self
+      .model
+      .borrow()
+      .notices
+      .iter()
+      .any(|notice| notice.id == id && notice.mirrored);
+    // Closing a mirrored toast only hides it, like an expiry.
+    if mirrored {
+      self.finish_notice(id, 1, false);
+    } else {
+      self.finish_notice(id, reason, reason == 2);
+    }
   }
 
   pub fn clear_notifications(self: &Rc<Self>, section: NoticeSection) {
     let mut model = self.model.borrow_mut();
     model.notices.retain(|notice| {
-      if notice.section != section {
+      if notice.section != section || notice.mirrored {
         return true;
       }
       self.cancel_expiry(notice.id);
@@ -642,22 +683,22 @@ impl Services {
         .borrow()
         .get(&id)
         .map(|local| local.handler.clone());
-      let delivered = if let Some(handler) = handler {
+      if let Some(handler) = handler {
         handler(action);
-        true
-      } else {
-        self
-          .bus
-          .emit_signal(
-            None,
-            NOTIFY_PATH,
-            NOTIFY,
-            "ActionInvoked",
-            Some(&(id, action).to_variant()),
-          )
-          .is_ok()
-      };
-      if delivered && !resident {
+        // Inbox notices leave once acted on, while resident ones stay until upstream drops them.
+        self.finish_notice(id, if resident { 1 } else { 2 }, !resident);
+      } else if self
+        .bus
+        .emit_signal(
+          None,
+          NOTIFY_PATH,
+          NOTIFY,
+          "ActionInvoked",
+          Some(&(id, action).to_variant()),
+        )
+        .is_ok()
+        && !resident
+      {
         self.finish_notice(id, 2, false);
       } else {
         (self.refresh)();

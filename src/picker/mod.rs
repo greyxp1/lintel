@@ -1,7 +1,7 @@
 mod apps;
 mod clipboard;
 mod paint;
-mod vault;
+pub mod vault;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1082,6 +1082,7 @@ impl Controller {
         body,
         ..Notice::default()
       },
+      true,
       |_| {},
     );
   }

@@ -20,6 +20,16 @@ in {
       default = {};
       description = "Pinned playlists keyed by name, with YouTube Music playlist IDs as values.";
     };
+    mail = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Gmail address whose unread inbox is synced with the Email tab, signing in with the `App Password` field of its `accounts.google.com` rbw entry.";
+    };
+    mailPasswordFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "File holding the Gmail app password, read instead of rbw so mail syncs while the vault is locked.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -34,6 +44,8 @@ in {
         ExecStart = utils.escapeSystemdExecArgs (
           [(lib.getExe cfg.package)]
           ++ lib.concatLists (lib.mapAttrsToList (name: id: ["--playlist" "${name}=${id}"]) cfg.playlists)
+          ++ lib.optionals (cfg.mail != null) ["--mail" cfg.mail]
+          ++ lib.optionals (cfg.mailPasswordFile != null) ["--mail-password-file" cfg.mailPasswordFile]
         );
         Restart = "on-failure";
       };
