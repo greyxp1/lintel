@@ -23,6 +23,8 @@ pub const UTILITY_WIDTH: i32 = 40;
 pub const TRAY_X: i32 = HISTORY_X + UTILITY_WIDTH;
 pub const MUSIC_X: i32 = WIDTH - HEADER_X - WING - UTILITY_WIDTH - 8;
 pub const AUDIO_X: i32 = MUSIC_X - UTILITY_WIDTH;
+const CLOCK_WIDTH: i32 = 96;
+const CLOCK_X: i32 = (WIDTH - CLOCK_WIDTH) / 2;
 const BUTTON_WIDTH: i32 = 40;
 const PLAYER_X: i32 = MUSIC_PANEL_X + 340;
 const PLAYER_WIDTH: i32 = MUSIC_PANEL_WIDTH - 340;
@@ -202,6 +204,7 @@ pub enum Panel {
   History,
   Tray,
   Audio,
+  Time,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,7 +440,13 @@ struct Hover {
 }
 
 const HOVER_DURATION: Duration = Duration::from_millis(100);
-const BUTTONS: [i32; 4] = [HISTORY_X, TRAY_X, AUDIO_X, MUSIC_X];
+const BUTTONS: [(i32, i32); 5] = [
+  (HISTORY_X, UTILITY_WIDTH),
+  (TRAY_X, UTILITY_WIDTH),
+  (CLOCK_X, CLOCK_WIDTH),
+  (AUDIO_X, UTILITY_WIDTH),
+  (MUSIC_X, UTILITY_WIDTH),
+];
 
 impl Hover {
   fn update(&mut self, active: bool) -> bool {
@@ -512,7 +521,7 @@ pub struct Model {
   pub(crate) bar_visible: bool,
   pub(crate) pointer_generation: u64,
   pub opacity: f64,
-  hover: [Hover; 4],
+  hover: [Hover; 5],
   sign_in_hover: Hover,
   audio_hover: [Hover; 4],
   pub playlist_epoch: u64,
@@ -548,6 +557,8 @@ pub struct Model {
   pub picker: crate::picker::Picker,
   offset: usize,
   history_tab: NoticeSection,
+  /// The browsed calendar month relative to the current one, so the panel follows month changes.
+  calendar_offset: i32,
 }
 
 impl Model {
@@ -571,18 +582,18 @@ impl Model {
   }
 
   pub fn hover_bar(&mut self, pointer: Option<(f64, f64)>) -> bool {
-    let mut changed = matches!(self.panel, Panel::Music | Panel::History | Panel::Tray)
-      && self.bar_pointer != pointer;
+    let mut changed = matches!(
+      self.panel,
+      Panel::Music | Panel::History | Panel::Tray | Panel::Time
+    ) && self.bar_pointer != pointer;
     changed |= self.panel == Panel::Audio && monitor_hit(self.bar_pointer) != monitor_hit(pointer);
     self.bar_pointer = pointer;
     if pointer.is_none() {
       self.row_scroll.set(None);
     }
-    for (left, hover) in BUTTONS.into_iter().zip(&mut self.hover) {
+    for ((left, width), hover) in BUTTONS.into_iter().zip(&mut self.hover) {
       let active = pointer.is_some_and(|(x, y)| {
-        y >= 0.0
-          && y < f64::from(HEIGHT)
-          && (f64::from(left)..f64::from(left + UTILITY_WIDTH)).contains(&x)
+        y >= 0.0 && y < f64::from(HEIGHT) && (f64::from(left)..f64::from(left + width)).contains(&x)
       });
       changed |= hover.update(active);
     }
@@ -820,6 +831,7 @@ impl Model {
     self.lyrics_scrolled = false;
     self.audio_hover = Default::default();
     self.offset = 0;
+    self.calendar_offset = 0;
     self.confirmation = None;
     self.seek_preview = None;
     self.queue_drag = None;
@@ -1136,6 +1148,7 @@ impl Model {
       Panel::History if self.clearable() => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
       Panel::History => HISTORY_TOP + 7 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
       Panel::Tray => PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
+      Panel::Time => CALENDAR_Y + 6 * CALENDAR_ROW + 10,
     }
   }
 
@@ -1541,6 +1554,12 @@ impl Model {
         } else {
           Panel::Tray
         });
+      } else if (CLOCK_X..CLOCK_X + CLOCK_WIDTH).contains(&x) {
+        self.select(if self.panel == Panel::Time {
+          Panel::None
+        } else {
+          Panel::Time
+        });
       } else if (AUDIO_X..AUDIO_X + UTILITY_WIDTH).contains(&x) {
         let open = self.panel != Panel::Audio;
         self.select(if open { Panel::Audio } else { Panel::None });
@@ -1843,6 +1862,16 @@ impl Model {
           notice.activate()
         }
       }
+      Panel::Time => {
+        if !right && (CALENDAR_NAV_Y..CALENDAR_NAV_Y + CALENDAR_NAV_SIZE).contains(&y) {
+          if (CALENDAR_PREVIOUS_X..CALENDAR_PREVIOUS_X + CALENDAR_NAV_SIZE).contains(&x) {
+            self.calendar_offset -= 1;
+          } else if (CALENDAR_NEXT_X..CALENDAR_NEXT_X + CALENDAR_NAV_SIZE).contains(&x) {
+            self.calendar_offset += 1;
+          }
+        }
+        None
+      }
       Panel::Tray => {
         let row = y - PANEL_Y - 34;
         if row < 0 {
@@ -1866,6 +1895,15 @@ impl Model {
 }
 
 const SLIDER_X: i32 = PANEL_X + 135;
+const CALENDAR_NAV_Y: i32 = PANEL_Y + 38;
+const CALENDAR_NAV_SIZE: i32 = 28;
+const CALENDAR_NEXT_X: i32 = PANEL_X + PANEL_WIDTH - 12 - CALENDAR_NAV_SIZE;
+const CALENDAR_PREVIOUS_X: i32 = CALENDAR_NEXT_X - CALENDAR_NAV_SIZE - 4;
+const CALENDAR_CELL: i32 = 48;
+const CALENDAR_X: i32 = PANEL_X + (PANEL_WIDTH - 7 * CALENDAR_CELL) / 2;
+const CALENDAR_WEEKDAYS_Y: i32 = PANEL_Y + 76;
+const CALENDAR_Y: i32 = PANEL_Y + 96;
+const CALENDAR_ROW: i32 = 30;
 const MONITOR_X: i32 = PANEL_X + PANEL_WIDTH - 40;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PopupTarget {
@@ -3672,6 +3710,9 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     return Ok(());
   }
+  if model.panel == Panel::Time {
+    return paint_calendar(cr, model);
+  }
   if model.panel == Panel::History {
     round(
       cr,
@@ -3900,6 +3941,160 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         Alignment::Left,
       );
     }
+  }
+  Ok(())
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+  match month {
+    2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+    2 => 28,
+    4 | 6 | 9 | 11 => 30,
+    _ => 31,
+  }
+}
+
+fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo::Result<()> {
+  if inside(
+    model.bar_pointer,
+    x,
+    CALENDAR_NAV_Y,
+    CALENDAR_NAV_SIZE,
+    CALENDAR_NAV_SIZE,
+  ) {
+    round(
+      cr,
+      x,
+      CALENDAR_NAV_Y,
+      CALENDAR_NAV_SIZE,
+      CALENDAR_NAV_SIZE,
+      6.0,
+    );
+    color(cr, 0xcba6f7, 0.25);
+    cr.fill()?;
+  }
+  let center = f64::from(x + CALENDAR_NAV_SIZE / 2);
+  let middle = f64::from(CALENDAR_NAV_Y + CALENDAR_NAV_SIZE / 2);
+  let reach = if forward { -2.5 } else { 2.5 };
+  color(cr, 0xcdd6f4, 1.0);
+  cr.save()?;
+  cr.set_line_width(1.6);
+  cr.set_line_cap(cairo::LineCap::Round);
+  cr.set_line_join(cairo::LineJoin::Round);
+  cr.move_to(center + reach, middle - 5.0);
+  cr.line_to(center - reach, middle);
+  cr.line_to(center + reach, middle + 5.0);
+  cr.stroke()?;
+  cr.restore()
+}
+
+fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
+  let Ok(now) = DateTime::now_local() else {
+    return Ok(());
+  };
+  let left = PANEL_X + 12;
+  if let Ok(date) = now.format("%A, %B %-d") {
+    color(cr, 0xcdd6f4, 1.0);
+    label(
+      cr,
+      &date,
+      (left, PANEL_Y + 10, PANEL_WIDTH - 24),
+      14,
+      Weight::Semibold,
+      Alignment::Left,
+    );
+  }
+  let month = now.year() * 12 + now.month() - 1 + model.calendar_offset;
+  let (year, month) = (month.div_euclid(12), month.rem_euclid(12) + 1);
+  let Ok(first) = DateTime::from_local(year, month, 1, 12, 0, 0.0) else {
+    return Ok(());
+  };
+  if let Ok(title) = first.format("%B %Y") {
+    let height = text_layout(cr, &title, 13, Weight::Semibold).pixel_size().1;
+    color(cr, 0xa6adc8, 1.0);
+    label(
+      cr,
+      &title,
+      (
+        left,
+        CALENDAR_NAV_Y + (CALENDAR_NAV_SIZE - height) / 2,
+        CALENDAR_PREVIOUS_X - left,
+      ),
+      13,
+      Weight::Semibold,
+      Alignment::Left,
+    );
+  }
+  calendar_chevron(cr, model, CALENDAR_PREVIOUS_X, false)?;
+  calendar_chevron(cr, model, CALENDAR_NEXT_X, true)?;
+  color(cr, 0xa6adc8, 1.0);
+  for (column, name) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    .into_iter()
+    .enumerate()
+  {
+    label(
+      cr,
+      name,
+      (
+        CALENDAR_X + column as i32 * CALENDAR_CELL,
+        CALENDAR_WEEKDAYS_Y,
+        CALENDAR_CELL,
+      ),
+      11,
+      Weight::Semibold,
+      Alignment::Center,
+    );
+  }
+  // Weeks start on Sunday, while glib numbers Monday through Sunday from 1.
+  let lead = first.day_of_week() % 7;
+  let previous = if month == 1 {
+    days_in_month(year - 1, 12)
+  } else {
+    days_in_month(year, month - 1)
+  };
+  let days = days_in_month(year, month);
+  let today = (model.calendar_offset == 0).then(|| now.day_of_month());
+  for cell in 0..42 {
+    let day = cell - lead + 1;
+    let (number, current) = if day < 1 {
+      (previous + day, false)
+    } else if day > days {
+      (day - days, false)
+    } else {
+      (day, true)
+    };
+    let x = CALENDAR_X + cell % 7 * CALENDAR_CELL;
+    let y = CALENDAR_Y + cell / 7 * CALENDAR_ROW;
+    let weight = if current && today == Some(day) {
+      round(
+        cr,
+        x + (CALENDAR_CELL - 26) / 2,
+        y + (CALENDAR_ROW - 26) / 2,
+        26,
+        26,
+        13.0,
+      );
+      color(cr, 0xcba6f7, 1.0);
+      cr.fill()?;
+      color(cr, 0x1e1e2e, 1.0);
+      Weight::Bold
+    } else if current {
+      color(cr, 0xcdd6f4, 1.0);
+      Weight::Normal
+    } else {
+      color(cr, 0xa6adc8, 0.45);
+      Weight::Normal
+    };
+    let text = number.to_string();
+    let height = text_layout(cr, &text, 12, weight).pixel_size().1;
+    label(
+      cr,
+      &text,
+      (x, y + (CALENDAR_ROW - height) / 2, CALENDAR_CELL),
+      12,
+      weight,
+      Alignment::Center,
+    );
   }
   Ok(())
 }
@@ -4229,27 +4424,33 @@ fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
 }
 
 fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
-  for (left, hover) in BUTTONS.into_iter().zip(&model.hover) {
+  for ((left, width), hover) in BUTTONS.into_iter().zip(&model.hover) {
     let opacity = hover.opacity();
     if opacity > 0.0 {
-      round(cr, left + 4, 5, UTILITY_WIDTH - 8, HEIGHT - 10, 8.0);
+      round(cr, left + 4, 5, width - 8, HEIGHT - 10, 8.0);
       color(cr, 0xcba6f7, opacity * 0.17);
       cr.fill()?;
     }
   }
-  color(cr, 0xcdd6f4, 1.0);
-  if let Ok(now) = DateTime::now_local().and_then(|time| time.format("%a, %b %-d   %-I:%M %p")) {
-    let left = TRAY_X + UTILITY_WIDTH;
+  color(
+    cr,
+    if model.panel == Panel::Time {
+      0xcba6f7
+    } else {
+      0xcdd6f4
+    },
+    1.0,
+  );
+  if let Ok(now) = DateTime::now_local().and_then(|time| time.format("%-I:%M %p")) {
     label(
       cr,
       &now,
-      (left, 11, AUDIO_X - left),
+      (CLOCK_X, 11, CLOCK_WIDTH),
       14,
       Weight::Semibold,
       Alignment::Center,
     );
   }
-  color(cr, 0xcdd6f4, 1.0);
   color(
     cr,
     if model.panel == Panel::History {
