@@ -1,9 +1,8 @@
-//! Read-only mirror of the calendars on a phone paired with Sunlith.
+//! Read-only mirror of the calendars on a phone running Sunlith.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
-use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -21,7 +20,8 @@ const INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const COOLDOWN: Duration = Duration::from_secs(30);
 const TIMEOUT_SECONDS: u32 = 10;
-const CONFIG_LIMIT: u64 = 4096;
+/// The phone's Sunlith address, resolved through Tailscale MagicDNS.
+const HOST: &str = "pixel-9:39393";
 const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const PAGE_LIMIT: usize = 50;
 pub const GRID_DAYS: i32 = 42;
@@ -156,13 +156,6 @@ fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
       Err(RecvTimeoutError::Timeout) => None,
       Err(RecvTimeoutError::Disconnected) => return,
     };
-    let Some(config) = Config::load() else {
-      if snapshot.take().is_some() && send.send_blocking(Update::default()).is_err() {
-        return;
-      }
-      next = Instant::now() + MAX_BACKOFF;
-      continue;
-    };
     let current = match snapshot {
       Some(ref current) => current,
       None => {
@@ -184,7 +177,7 @@ fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
       continue;
     }
     let middle = focus + GRID_DAYS / 2;
-    let delay = match fetch(&config, middle - PADDING, middle + PADDING) {
+    let delay = match fetch(middle - PADDING, middle + PADDING) {
       Ok(fresh) => {
         inbox::save(&cache_path(), &fresh);
         if send.send_blocking(update(&fresh)).is_err() {
@@ -285,7 +278,7 @@ struct Time {
   date_time: Option<String>,
 }
 
-fn fetch(config: &Config, from: i32, to: i32) -> Result<Snapshot, String> {
+fn fetch(from: i32, to: i32) -> Result<Snapshot, String> {
   let bound = |day| {
     let (year, month, day) = date(day)?.ymd();
     let midnight = DateTime::from_local(year, month, day, 0, 0, 0.0).ok()?;
@@ -298,7 +291,7 @@ fn fetch(config: &Config, from: i32, to: i32) -> Result<Snapshot, String> {
   };
   let (time_min, time_max) = bound(from).zip(bound(to)).ok_or("invalid date range")?;
   let mut events = Vec::new();
-  for calendar in list::<Calendar>(config, "list_calendars", json!({ "limit": 100 }))? {
+  for calendar in list::<Calendar>("list_calendars", json!({ "limit": 100 }))? {
     if !calendar.selected {
       continue;
     }
@@ -308,7 +301,7 @@ fn fetch(config: &Config, from: i32, to: i32) -> Result<Snapshot, String> {
       "timeMax": time_max,
       "limit": 100,
     });
-    for event in list::<RemoteEvent>(config, "list_events", arguments)? {
+    for event in list::<RemoteEvent>("list_events", arguments)? {
       if let Some(span) = span(&event.start, &event.end) {
         events.push(Event {
           calendar: calendar.id.clone(),
@@ -341,14 +334,10 @@ fn span(start: &Time, end: &Time) -> Option<Span> {
   }
 }
 
-fn list<T: DeserializeOwned>(
-  config: &Config,
-  tool: &str,
-  mut arguments: Value,
-) -> Result<Vec<T>, String> {
+fn list<T: DeserializeOwned>(tool: &str, mut arguments: Value) -> Result<Vec<T>, String> {
   let mut items = Vec::new();
   for _ in 0..PAGE_LIMIT {
-    let page: Page<T> = call(config, tool, &arguments)?;
+    let page: Page<T> = call(tool, &arguments)?;
     items.extend(page.items);
     let Some(token) = page.next_page_token else {
       return Ok(items);
@@ -358,8 +347,8 @@ fn list<T: DeserializeOwned>(
   Err(format!("{tool} returned too many pages"))
 }
 
-/// Sends one tool call over a connection pinned to the paired certificate.
-fn call<T: DeserializeOwned>(config: &Config, tool: &str, arguments: &Value) -> Result<T, String> {
+/// Sends one tool call to Sunlith over plain HTTP, which Tailscale already encrypts.
+fn call<T: DeserializeOwned>(tool: &str, arguments: &Value) -> Result<T, String> {
   #[derive(Deserialize)]
   struct Reply<T> {
     result: T,
@@ -368,38 +357,20 @@ fn call<T: DeserializeOwned>(config: &Config, tool: &str, arguments: &Value) -> 
   let client = gio::SocketClient::new();
   client.set_timeout(TIMEOUT_SECONDS);
   let connection = client
-    .connect_to_host(&config.host, config.port, None::<&gio::Cancellable>)
-    .map_err(|error| error.to_string())?;
-  let tls = gio::TlsClientConnection::new(&connection, None::<&gio::SocketConnectable>)
+    .connect_to_host(HOST, 0, None::<&gio::Cancellable>)
     .map_err(|error| error.to_string())?;
   // Sunlith closes after one response, and Content-Length below detects truncation.
-  tls.set_require_close_notify(false);
-  let pin = config.pin.clone();
-  tls.connect_accept_certificate(move |_, certificate, _| pinned(certificate, &pin));
-  tls
-    .handshake(None::<&gio::Cancellable>)
-    .map_err(|error| error.to_string())?;
-  // Certificates that validate against system roots skip the signal, so check the pin again.
-  if !tls
-    .peer_certificate()
-    .is_some_and(|certificate| pinned(&certificate, &config.pin))
-  {
-    return Err("the phone certificate does not match the pairing".to_owned());
-  }
   let request = format!(
-    "POST /v1/tools HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-    config.host,
-    config.port,
-    config.token,
+    "POST /v1/tools HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
     body.len(),
   );
-  tls
+  connection
     .output_stream()
     .into_write()
     .write_all(request.as_bytes())
     .map_err(|error| error.to_string())?;
   let mut response = Vec::new();
-  tls
+  connection
     .input_stream()
     .into_read()
     .take(RESPONSE_LIMIT + 1)
@@ -430,102 +401,4 @@ fn call<T: DeserializeOwned>(config: &Config, tool: &str, arguments: &Value) -> 
   serde_json::from_slice::<Reply<T>>(body)
     .map(|reply| reply.result)
     .map_err(|error| format!("invalid {tool} response: {error}"))
-}
-
-fn pinned(certificate: &gio::TlsCertificate, pin: &str) -> bool {
-  let Some(der) = certificate.certificate() else {
-    return false;
-  };
-  let Some(mut checksum) = glib::Checksum::new(glib::ChecksumType::Sha256) else {
-    return false;
-  };
-  checksum.update(&der);
-  let digest = checksum.string().unwrap_or_default();
-  // Compare without exiting early so timing reveals nothing about the pin.
-  digest.len() == pin.len()
-    && digest
-      .bytes()
-      .zip(pin.bytes())
-      .fold(0, |difference, (a, b)| difference | (a ^ b))
-      == 0
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Pairing {
-  version: u8,
-  base_url: String,
-  certificate_sha256: String,
-  token: String,
-}
-
-struct Config {
-  host: String,
-  port: u16,
-  pin: String,
-  token: String,
-}
-
-impl Config {
-  /// Reads the active pairing, treating anything missing or invalid as no pairing.
-  fn load() -> Option<Self> {
-    let pointer =
-      std::fs::read_to_string(glib::user_config_dir().join("sunlith/active-config-path")).ok()?;
-    let path = Path::new(pointer.trim());
-    if !path.is_absolute() {
-      return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-      .ok()?
-      .take(CONFIG_LIMIT + 1)
-      .read_to_end(&mut bytes)
-      .ok()?;
-    if bytes.len() as u64 > CONFIG_LIMIT {
-      return None;
-    }
-    let pairing: Pairing = serde_json::from_slice(&bytes).ok()?;
-    let (host, port) = address(&pairing.base_url)?;
-    let pin = &pairing.certificate_sha256;
-    let token = &pairing.token;
-    let valid = pairing.version == 1
-      && pin.len() == 64
-      && pin
-        .bytes()
-        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-      && token.len() == 43
-      && token
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-    valid.then(|| Self {
-      host: host.to_string(),
-      port,
-      pin: pairing.certificate_sha256,
-      token: pairing.token,
-    })
-  }
-}
-
-/// Accepts only `https://` with a private literal IPv4 address and an optional port.
-fn address(url: &str) -> Option<(Ipv4Addr, u16)> {
-  let rest = url.strip_prefix("https://")?;
-  let rest = rest.strip_suffix('/').unwrap_or(rest);
-  let (host, port) = match rest.split_once(':') {
-    Some((host, port))
-      if !port.starts_with('0') && port.bytes().all(|byte| byte.is_ascii_digit()) =>
-    {
-      (host, port.parse().ok()?)
-    }
-    Some(_) => return None,
-    None => (rest, 443),
-  };
-  // The standard parser rejects leading zeros, paths, queries and credentials.
-  let ip: Ipv4Addr = host.parse().ok()?;
-  let [a, b, ..] = ip.octets();
-  let private = a == 10
-    || a == 127
-    || (a == 172 && (16..=31).contains(&b))
-    || (a == 192 && b == 168)
-    || (a == 100 && (64..=127).contains(&b));
-  private.then_some((ip, port))
 }
