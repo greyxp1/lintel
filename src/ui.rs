@@ -213,6 +213,7 @@ pub enum Layer {
   Popup,
   Picker,
   Corner(u32, u8),
+  Backdrop,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -519,6 +520,8 @@ pub struct Model {
   pub reconnect: bool,
   pub signing_in: Option<SignInStage>,
   pub(crate) bar_visible: bool,
+  /// Keeps the bar open without hover until it is dismissed.
+  pub(crate) bar_grabbed: bool,
   pub(crate) pointer_generation: u64,
   pub opacity: f64,
   hover: [Hover; 5],
@@ -836,6 +839,12 @@ impl Model {
     self.seek_preview = None;
     self.queue_drag = None;
     self.slider_preview = None;
+  }
+
+  pub fn dismiss_bar(&mut self) {
+    self.select(Panel::None);
+    self.bar_visible = false;
+    self.bar_grabbed = false;
   }
 
   pub fn dismiss_confirmation(&mut self) -> bool {
@@ -1296,7 +1305,7 @@ impl Model {
     self.queue_drag = None;
     self.slider_preview = None;
     self.pointer_generation = self.pointer_generation.wrapping_add(1);
-    self.bar_visible = self.panel != Panel::None;
+    self.bar_visible = self.panel != Panel::None || self.bar_grabbed;
   }
 
   fn visible_list_rows(&self) -> usize {

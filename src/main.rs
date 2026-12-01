@@ -30,6 +30,7 @@ const HELP: &str = "Wayland desktop shell
 Usage: lintel [OPTIONS]
        lintel player [YTM ARGUMENTS]
        lintel music [LIBRARY ARGUMENTS]
+       lintel toggle-bar
        lintel toggle-audio
        lintel volume up|down
        lintel picker apps|clipboard|passwords [--search QUERY]
@@ -70,11 +71,16 @@ fn run() -> Result<()> {
   if args.peek().is_some_and(|arg| arg == "player") {
     return Err(Command::new("ytm").args(args.skip(1)).exec().into());
   }
-  if args.peek().is_some_and(|arg| arg == "toggle-audio") {
-    if args.nth(1).is_some() {
-      return Err("toggle-audio takes no arguments".into());
+  if let Some(method) = args.peek().and_then(|arg| match arg.as_str() {
+    "toggle-bar" => Some("ToggleBar"),
+    "toggle-audio" => Some("ToggleAudio"),
+    _ => None,
+  }) {
+    let command = args.next().unwrap_or_default();
+    if args.next().is_some() {
+      return Err(format!("{command} takes no arguments").into());
     }
-    return services::toggle_audio();
+    return services::shell_call(method, None);
   }
   if args.peek().is_some_and(|arg| arg == "volume") {
     let step = match args.nth(1).as_deref() {
@@ -198,6 +204,8 @@ fn run() -> Result<()> {
     watch_player();
   }
 
+  let bar_model = model.clone();
+  let bar_refresh = refresh.clone();
   let audio_model = model.clone();
   let audio_refresh = refresh.clone();
   let step_model = model.clone();
@@ -206,10 +214,26 @@ fn run() -> Result<()> {
   let toggle_picker = pickers.clone();
   services.bind_shell(
     move || {
+      let mut state = bar_model.borrow_mut();
+      if state.bar_grabbed || state.panel != Panel::None {
+        state.dismiss_bar();
+      } else {
+        state.bar_visible = true;
+        state.bar_grabbed = true;
+      }
+      state.pointer_generation = state.pointer_generation.wrapping_add(1);
+      drop(state);
+      bar_refresh();
+    },
+    move || {
       let mut state = audio_model.borrow_mut();
       let open = state.panel != Panel::Audio;
-      state.select(if open { Panel::Audio } else { Panel::None });
-      state.bar_visible = open;
+      if open {
+        state.select(Panel::Audio);
+        state.bar_visible = true;
+      } else {
+        state.dismiss_bar();
+      }
       state.pointer_generation = state.pointer_generation.wrapping_add(1);
       drop(state);
       audio_refresh();
@@ -279,9 +303,8 @@ fn run() -> Result<()> {
               drop(state);
               fetch_small_covers(&model, &redraw);
               redraw();
-            } else if state.panel != Panel::None {
-              state.select(Panel::None);
-              state.bar_visible = false;
+            } else if state.panel != Panel::None || state.bar_grabbed {
+              state.dismiss_bar();
               drop(state);
               redraw();
             }
@@ -300,10 +323,9 @@ fn run() -> Result<()> {
               let mut state = model.borrow_mut();
               if state.pointer_generation == generation
                 && !state.bar_hovered()
-                && state.panel != Panel::None
+                && (state.panel != Panel::None || state.bar_grabbed)
               {
-                state.select(Panel::None);
-                state.bar_visible = false;
+                state.dismiss_bar();
                 drop(state);
                 redraw();
               }
@@ -768,7 +790,10 @@ fn run() -> Result<()> {
             let redraw = redraw.clone();
             glib::timeout_add_local_once(Duration::from_millis(90), move || {
               let mut state = model.borrow_mut();
-              if state.pointer_generation == generation && state.panel == Panel::None {
+              if state.pointer_generation == generation
+                && state.panel == Panel::None
+                && !state.bar_grabbed
+              {
                 state.bar_visible = false;
                 drop(state);
                 redraw();
@@ -783,8 +808,7 @@ fn run() -> Result<()> {
             services.invoke(id, &action);
             let mut state = model.borrow_mut();
             if state.panel == Panel::History {
-              state.select(Panel::None);
-              state.bar_visible = false;
+              state.dismiss_bar();
             }
           }
           Action::Tray(address, method) => services.tray_action(&address, method),

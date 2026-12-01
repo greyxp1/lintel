@@ -246,10 +246,6 @@ fn claim(bus: &DBusConnection, name: &str) -> Result<()> {
   Ok(())
 }
 
-pub fn toggle_audio() -> Result<()> {
-  shell_call("ToggleAudio", None)
-}
-
 pub fn step_volume(step: i32) -> Result<()> {
   shell_call("StepVolume", Some(&(step,).to_variant()))
 }
@@ -258,7 +254,7 @@ pub fn toggle_picker(mode: &str, search: &str) -> Result<()> {
   shell_call("TogglePicker", Some(&(mode, search).to_variant()))
 }
 
-fn shell_call(method: &str, args: Option<&Variant>) -> Result<()> {
+pub fn shell_call(method: &str, args: Option<&Variant>) -> Result<()> {
   let bus = gio::bus_get_sync(gio::BusType::Session, None::<&Cancellable>)?;
   bus.call_sync(
     Some(SHELL),
@@ -296,13 +292,15 @@ impl Services {
 
   pub fn bind_shell(
     &self,
+    bar: impl Fn() + 'static,
     toggle: impl Fn() + 'static,
     step: impl Fn(i32) + 'static,
     picker: impl Fn(Mode, &str) + 'static,
   ) -> Result<()> {
     claim(&self.bus, SHELL)?;
     let interface = DBusNodeInfo::for_xml(
-      "<node><interface name='org.lintel.Shell'><method name='ToggleAudio'/>\
+      "<node><interface name='org.lintel.Shell'><method name='ToggleBar'/>\
+      <method name='ToggleAudio'/>\
       <method name='StepVolume'><arg type='i' direction='in'/></method>\
       <method name='TogglePicker'><arg type='s' direction='in'/>\
       <arg type='s' direction='in'/></method></interface></node>",
@@ -314,6 +312,7 @@ impl Services {
       .register_object(SHELL_PATH, &interface)
       .method_call(move |_, _, _, _, method, args, invocation| {
         match method {
+          "ToggleBar" => bar(),
           "ToggleAudio" => toggle(),
           "StepVolume" => {
             let amount = args.child_get::<i32>(0);
