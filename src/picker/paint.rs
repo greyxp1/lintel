@@ -13,8 +13,6 @@ const PAD: i32 = 12;
 const FIELD: i32 = 50;
 const LIST_Y: i32 = PAD + FIELD + 10;
 const ROW: i32 = 56;
-/// Lists show between this many rows and `MAX_ROWS`, so short lists shrink the card.
-const MIN_ROWS: usize = 3;
 const MAX_ROWS: usize = 8;
 const ROW_PAD: i32 = 14;
 const CLIP_WIDTH: i32 = 960;
@@ -63,7 +61,7 @@ pub(super) fn card(view: &View) -> Card {
       )),
     };
   }
-  let height = view.matches.len().clamp(MIN_ROWS, MAX_ROWS) as i32 * ROW;
+  let height = MAX_ROWS as i32 * ROW;
   Card {
     width: WIDTH,
     height: LIST_Y + height + PAD,
