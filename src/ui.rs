@@ -215,8 +215,8 @@ pub enum CalendarView {
 }
 
 const CALENDAR_VIEWS: [(CalendarView, &str, i32); 2] = [
-  (CalendarView::Month, "Month", 52),
-  (CalendarView::Week, "Week", 46),
+  (CalendarView::Month, "Month", 56),
+  (CalendarView::Week, "Week", 49),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1063,8 +1063,8 @@ impl Model {
       items.push(WeekItem {
         x: WEEK_COLUMNS_X + from * WEEK_COLUMN + 1,
         y: ALL_DAY_Y + lane as i32 * ALL_DAY_ROW,
-        width: (to - from + 1) * WEEK_COLUMN - 3,
-        height: ALL_DAY_ROW - 2,
+        width: (to - from + 1) * WEEK_COLUMN - 2,
+        height: ALL_DAY_ROW - 3,
         entry: Some(index),
         day: start + from,
         hidden: 0,
@@ -1075,8 +1075,8 @@ impl Model {
         items.push(WeekItem {
           x: WEEK_COLUMNS_X + column * WEEK_COLUMN + 1,
           y: ALL_DAY_Y + visible as i32 * ALL_DAY_ROW,
-          width: WEEK_COLUMN - 3,
-          height: ALL_DAY_ROW - 2,
+          width: WEEK_COLUMN - 2,
+          height: ALL_DAY_ROW - 3,
           entry: None,
           day: start + column,
           hidden: count,
@@ -1088,7 +1088,7 @@ impl Model {
 
   fn week_grid_top(&self) -> i32 {
     let rows = self.week_chips().1;
-    ALL_DAY_Y + if rows > 0 { rows * ALL_DAY_ROW + 4 } else { 0 }
+    ALL_DAY_Y + if rows > 0 { rows * ALL_DAY_ROW } else { 0 }
   }
 
   /// Lays out the browsed week's timed events, with `y` measured from midnight.
@@ -2249,19 +2249,27 @@ const AGENDA_ROWS: usize = 4;
 const WEEKDAYS: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 /// The week view widens to the music panel's edges.
 const WEEK_LEFT: i32 = MUSIC_PANEL_X + 12;
-const WEEK_GUTTER: i32 = 38;
+const WEEK_GUTTER: i32 = 44;
 const WEEK_COLUMNS_X: i32 = WEEK_LEFT + WEEK_GUTTER;
 const WEEK_COLUMN: i32 = (WIDTH - WEEK_LEFT - WEEK_COLUMNS_X) / 7;
 const WEEK_WEEKDAYS_Y: i32 = PANEL_Y + 46;
 const WEEK_DATE_Y: i32 = PANEL_Y + 62;
 const WEEK_DATE: i32 = 24;
-const ALL_DAY_Y: i32 = PANEL_Y + 92;
-const ALL_DAY_ROW: i32 = 20;
+const ALL_DAY_Y: i32 = PANEL_Y + 90;
+/// All-day chips are 3px apart.
+const ALL_DAY_ROW: i32 = 23;
 const ALL_DAY_ROWS: usize = 3;
-const WEEK_HOUR: i32 = 40;
-const WEEK_VIEW_HEIGHT: i32 = 8 * WEEK_HOUR;
+const WEEK_HOUR: i32 = 46;
+/// The timeline shows whole hours, so it opens and ends on an hour line.
+const WEEK_VIEW_HEIGHT: i32 = 7 * WEEK_HOUR;
 const WEEK_MAX_SCROLL: i32 = 24 * WEEK_HOUR - WEEK_VIEW_HEIGHT;
-const WEEK_FOOTER: i32 = 32;
+const WEEK_FOOTER: i32 = 10;
+/// Hour labels sit centered on their line and fade over this distance at the timeline's edges.
+const WEEK_LABEL_FADE: i32 = 7;
+const WEEK_SEAM: f64 = 14.0;
+const WEEK_RADIUS: f64 = 8.0;
+const WEEK_INK: u32 = 0x121212;
+const WEEK_TEXT_FADE: f64 = 18.0;
 /// Short events stretch to this length so their titles stay readable.
 const MIN_EVENT_MINUTES: i32 = 24;
 /// Overlapping events split a day into at most this many lanes before collapsing into `+N`.
@@ -2305,8 +2313,10 @@ fn place_week_cluster(
   } else {
     lanes
   };
-  let width = (WEEK_COLUMN - 3) / lanes.clamp(1, WEEK_LANES) as i32;
-  let left = WEEK_COLUMNS_X + column * WEEK_COLUMN + 1;
+  // Cards are inset 1px within their lane, leaving 2px gaps that line up with the hour tiles.
+  let lanes = lanes.clamp(1, WEEK_LANES) as i32;
+  let edge =
+    |lane: usize| WEEK_COLUMNS_X + column * WEEK_COLUMN + lane as i32 * WEEK_COLUMN / lanes;
   let y = |minute: i32| minute * WEEK_HOUR / 60;
   let mut hidden = 0;
   let mut hidden_from = i32::MAX;
@@ -2317,9 +2327,9 @@ fn place_week_cluster(
       continue;
     }
     items.push(WeekItem {
-      x: left + lane as i32 * width,
+      x: edge(lane) + 1,
       y: y(from) + 1,
-      width: width - 1,
+      width: edge(lane + 1) - edge(lane) - 2,
       height: y(to) - y(from) - 2,
       entry: Some(index),
       day,
@@ -2328,20 +2338,15 @@ fn place_week_cluster(
   }
   if hidden > 0 {
     items.push(WeekItem {
-      x: left + shown as i32 * width,
+      x: edge(shown) + 1,
       y: y(hidden_from) + 1,
-      width: width - 1,
-      height: 18,
+      width: edge(shown + 1) - edge(shown) - 2,
+      height: 20,
       entry: None,
       day,
       hidden,
     });
   }
-}
-
-fn hour_label(hour: i32) -> String {
-  let suffix = if hour < 12 { 'a' } else { 'p' };
-  format!("{}{suffix}", (hour + 11) % 12 + 1)
 }
 
 const MONITOR_X: i32 = PANEL_X + PANEL_WIDTH - 40;
@@ -4500,9 +4505,9 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     if selected || hovered {
       round(
         cr,
-        x + 3,
+        x + 2,
         CALENDAR_NAV_Y + 3,
-        width - 6,
+        width - 4,
         CALENDAR_NAV_SIZE - 6,
         6.0,
       );
@@ -4681,6 +4686,8 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
   Ok(())
 }
 
+/// Paints an event card with its title wrapped over the lines that fit, fading the last line out
+/// instead of ellipsizing it when the card cannot hold the whole title.
 fn paint_week_item(
   cr: &Context,
   model: &Model,
@@ -4689,9 +4696,9 @@ fn paint_week_item(
   hovered: Option<(&crate::calendar::Entry, i32)>,
 ) -> cairo::Result<()> {
   let y = top + item.y;
-  let radius = 6.0_f64.min(f64::from(item.height.min(item.width)) / 2.0);
+  let radius = WEEK_RADIUS.min(f64::from(item.height.min(item.width)) / 2.0);
+  round(cr, item.x, y, item.width, item.height, radius);
   let Some(entry) = item.entry.map(|index| &model.calendar.entries[index]) else {
-    round(cr, item.x, y, item.width, item.height, radius);
     color(cr, 0xcdd6f4, 0.1);
     cr.fill()?;
     let text = format!("+{}", item.hidden);
@@ -4708,47 +4715,105 @@ fn paint_week_item(
     return Ok(());
   };
   let active = hovered.is_some_and(|(hover, day)| std::ptr::eq(hover, entry) && day == item.day);
-  cr.save()?;
-  round(cr, item.x, y, item.width, item.height, radius);
-  cr.clip_preserve();
-  color(cr, entry.color, if active { 0.38 } else { 0.24 });
+  let (red, green, blue) = blend_color(entry.color, 0xffffff, if active { 0.3 } else { 0.0 });
+  cr.set_source_rgb(red, green, blue);
   cr.fill()?;
-  color(cr, entry.color, 1.0);
-  cr.rectangle(f64::from(item.x), f64::from(y), 3.0, f64::from(item.height));
-  cr.fill()?;
-  let width = item.width - 8;
+  let padding = if item.width < 72 { 4 } else { 6 };
+  let padding_y = if item.height < 28 { 1 } else { 3 };
+  let (left, width) = (item.x + padding, item.width - 2 * padding);
+  let height = item.height - 2 * padding_y;
   // Lanes too narrow for a letter stay plain, and hovering still names them.
-  if width >= 20 {
-    let height = text_layout(cr, &entry.title, 11, Weight::Semibold)
-      .pixel_size()
-      .1;
-    let title_y = if item.height < 22 {
-      y + (item.height - height) / 2
-    } else {
-      y + 3
-    };
-    color(cr, 0xcdd6f4, 1.0);
-    label(
-      cr,
-      &entry.title,
-      (item.x + 6, title_y, width),
-      11,
-      Weight::Semibold,
-      Alignment::Left,
+  if width < 12 {
+    return Ok(());
+  }
+  let layout = text_layout(cr, &entry.title, 11, Weight::Semibold);
+  layout.set_width(width * SCALE);
+  layout.set_wrap(pango::WrapMode::Word);
+  // Split lanes center their title unless a word overflows, which then fades out from the left.
+  if item.width < WEEK_COLUMN - 2 && layout.pixel_extents().1.width() <= width {
+    layout.set_alignment(Alignment::Center);
+  }
+  // Collects the top, bottom, start and overflow of the lines that fit, and always the first.
+  let mut lines = Vec::new();
+  let mut iter = layout.iter();
+  loop {
+    let (line_top, line_bottom) = iter.line_yrange();
+    let bottom = (line_bottom + SCALE - 1) / SCALE;
+    if !lines.is_empty() && bottom > height {
+      break;
+    }
+    let overflow = iter.line_extents().1.width() > width * SCALE;
+    lines.push((line_top / SCALE, bottom, iter.index(), overflow));
+    if !iter.next_line() {
+      break;
+    }
+  }
+  let cut = lines.len() < layout.line_count() as usize;
+  let (last_top, text_height, start, _) = lines[lines.len() - 1];
+  let text_y = y + padding_y + (height - text_height).max(0) / 2;
+  cr.save()?;
+  cr.rectangle(
+    f64::from(left),
+    f64::from(y + padding_y),
+    f64::from(width),
+    f64::from(height),
+  );
+  cr.clip();
+  color(cr, WEEK_INK, 1.0);
+  cr.save()?;
+  if cut {
+    cr.rectangle(
+      f64::from(left),
+      f64::from(text_y),
+      f64::from(width),
+      f64::from(last_top),
     );
-    if item.height >= 34 && !entry.all_day() {
-      color(cr, 0xa6adc8, 1.0);
-      label(
-        cr,
-        &entry.time(item.day),
-        (item.x + 6, y + 18, width),
-        10,
-        Weight::Normal,
-        Alignment::Left,
+    cr.clip();
+  }
+  cr.move_to(f64::from(left), f64::from(text_y));
+  pangocairo::functions::show_layout(cr, &layout);
+  cr.restore()?;
+  // The last line of a cut title runs on unwrapped.
+  if cut {
+    let rest = text_layout(cr, &entry.title[start as usize..], 11, Weight::Semibold);
+    cr.move_to(f64::from(left), f64::from(text_y + last_top));
+    pangocairo::functions::show_layout(cr, &rest);
+  }
+  // Lines running past the card fade into it.
+  let right = f64::from(left + width);
+  let fade_width = WEEK_TEXT_FADE.min(f64::from(width) / 2.0);
+  for &(line_top, line_bottom, _, overflow) in &lines {
+    if overflow || cut && line_top == last_top {
+      cr.rectangle(
+        right - fade_width,
+        f64::from(text_y + line_top),
+        fade_width,
+        f64::from(line_bottom - line_top),
       );
     }
   }
+  let fade = cairo::LinearGradient::new(right - fade_width, 0.0, right, 0.0);
+  fade.add_color_stop_rgba(0.0, red, green, blue, 0.0);
+  fade.add_color_stop_rgba(1.0, red, green, blue, 1.0);
+  cr.set_source(&fade)?;
+  cr.fill()?;
   cr.restore()
+}
+
+/// Paints an hour such as `7 AM` with a smaller suffix, right-aligned in the gutter and centered on `line`.
+fn paint_hour_label(cr: &Context, hour: i32, line: i32, alpha: f64) {
+  let number = text_layout(cr, &((hour + 11) % 12 + 1).to_string(), 11, Weight::Medium);
+  let suffix = text_layout(cr, if hour < 12 { "AM" } else { "PM" }, 9, Weight::Medium);
+  let (number_width, number_height) = number.pixel_size();
+  let suffix_width = suffix.pixel_size().0;
+  let number_y = f64::from(line) - f64::from(number_height) / 2.0;
+  let baseline = number_y + f64::from(number.baseline() - suffix.baseline()) / f64::from(SCALE);
+  let right = f64::from(WEEK_COLUMNS_X - 6);
+  color(cr, 0xa6adc8, alpha);
+  cr.move_to(right - f64::from(suffix_width), baseline);
+  pangocairo::functions::show_layout(cr, &suffix);
+  cr.move_to(right - f64::from(suffix_width + 2 + number_width), number_y);
+  pangocairo::functions::show_layout(cr, &number);
 }
 
 fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
@@ -4797,88 +4862,149 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     paint_week_item(cr, model, chip, 0, hovered)?;
   }
   let top = model.week_grid_top();
+  let bottom = top + WEEK_VIEW_HEIGHT;
+  let origin = top - model.week_scroll;
+  let columns = 7 * WEEK_COLUMN;
+  // The gutter reaches above the timeline so the first label shows whole, and labels fade out
+  // at the edges instead of being cut in half.
   cr.save()?;
   cr.rectangle(
     f64::from(WEEK_LEFT),
+    f64::from(top - 2 * WEEK_LABEL_FADE),
+    f64::from(WEEK_GUTTER),
+    f64::from(WEEK_VIEW_HEIGHT + 2 * WEEK_LABEL_FADE),
+  );
+  cr.clip();
+  let fade = |distance: i32| (f64::from(distance) / f64::from(WEEK_LABEL_FADE)).clamp(0.0, 1.0);
+  for hour in 0..24 {
+    let line = origin + hour * WEEK_HOUR;
+    let alpha = fade(line - top + WEEK_LABEL_FADE) * fade(bottom - line);
+    if alpha > 0.0 {
+      paint_hour_label(cr, hour, line, alpha);
+    }
+  }
+  cr.restore()?;
+  cr.save()?;
+  cr.rectangle(
+    f64::from(WEEK_COLUMNS_X),
     f64::from(top),
-    f64::from(WIDTH - 2 * WEEK_LEFT),
+    f64::from(columns),
     f64::from(WEEK_VIEW_HEIGHT),
   );
   cr.clip();
-  let origin = top - model.week_scroll;
   let first_hour = model.week_scroll / WEEK_HOUR;
   for hour in first_hour..(first_hour + WEEK_VIEW_HEIGHT / WEEK_HOUR + 1).min(24) {
     let y = origin + hour * WEEK_HOUR;
-    color(cr, 0xa6adc8, 0.8);
-    label(
-      cr,
-      &hour_label(hour),
-      (WEEK_LEFT, y + 2, WEEK_GUTTER - 8),
-      10,
-      Weight::Normal,
-      Alignment::Right,
-    );
     for column in 0..7 {
       let x = WEEK_COLUMNS_X + column * WEEK_COLUMN;
-      round(cr, x, y, WEEK_COLUMN - 1, WEEK_HOUR - 1, 6.0);
+      round(
+        cr,
+        x + 1,
+        y + 1,
+        WEEK_COLUMN - 2,
+        WEEK_HOUR - 2,
+        WEEK_RADIUS,
+      );
+      color(cr, 0x313244, 0.55);
       if start + column == today {
-        color(cr, 0xcba6f7, 0.07);
-      } else {
-        color(cr, 0xcdd6f4, 0.035);
+        cr.fill_preserve()?;
+        color(cr, 0xcba6f7, 0.16);
       }
       cr.fill()?;
     }
   }
-  for block in &model.week_blocks() {
+  let blocks = model.week_blocks();
+  for block in &blocks {
     paint_week_item(cr, model, block, origin, hovered)?;
   }
   if (start..start + 7).contains(&today)
     && let Ok(now) = DateTime::now_local()
   {
-    let y = origin + (now.hour() * 60 + now.minute()) * WEEK_HOUR / 60;
-    let x = WEEK_COLUMNS_X + (today - start) * WEEK_COLUMN;
-    round(cr, x, y - 1, WEEK_COLUMN - 1, 2, 1.0);
-    color(cr, 0xcba6f7, 1.0);
-    cr.fill()?;
+    let minute = now.hour() * 60 + now.minute();
+    let now_y = minute * WEEK_HOUR / 60;
+    // The line darkens over an event so it stays visible on the pastel card.
+    let covered = blocks.iter().any(|block| {
+      block.day == today
+        && block.entry.is_some()
+        && (block.y..block.y + block.height).contains(&now_y)
+    });
+    let x = f64::from(WEEK_COLUMNS_X + (today - start) * WEEK_COLUMN);
+    let y = f64::from(origin) + f64::from(minute * WEEK_HOUR) / 60.0;
+    cr.set_line_width(2.5);
+    cr.set_line_cap(cairo::LineCap::Round);
+    // Round caps reach 1.25px past each end, leaving a 5px inset.
+    cr.move_to(x + 6.25, y);
+    cr.line_to(x + f64::from(WEEK_COLUMN) - 6.25, y);
+    if covered {
+      color(cr, WEEK_INK, 0.6);
+    } else {
+      color(cr, 0xcba6f7, 1.0);
+    }
+    cr.stroke()?;
   }
+  // Content scrolled under the top edge fades into the header.
+  let (red, green, blue) = blend_color(model.bar_background(), 0, 0.0);
+  let seam = cairo::LinearGradient::new(0.0, f64::from(top), 0.0, f64::from(top) + WEEK_SEAM);
+  seam.add_color_stop_rgba(0.0, red, green, blue, 0.45);
+  seam.add_color_stop_rgba(1.0, red, green, blue, 0.0);
+  cr.set_source(&seam)?;
+  cr.rectangle(
+    f64::from(WEEK_COLUMNS_X),
+    f64::from(top),
+    f64::from(columns),
+    WEEK_SEAM,
+  );
+  cr.fill()?;
   cr.restore()?;
-  // Hovering an event spells out its full title and time below the timeline.
-  if let Some((entry, day)) = hovered {
-    let (x, y) = (WEEK_LEFT + 4, top + WEEK_VIEW_HEIGHT + 4);
-    cr.arc(
-      f64::from(x + 4),
-      f64::from(y + 11),
-      4.0,
-      0.0,
-      std::f64::consts::TAU,
-    );
-    color(cr, entry.color, 1.0);
-    cr.fill()?;
-    let time = entry.time(day);
-    let (time_width, height) = text_layout(cr, &time, 11, Weight::Normal).pixel_size();
-    color(cr, 0xa6adc8, 1.0);
-    label(
-      cr,
-      &time,
-      (x + 14, y + (22 - height) / 2, time_width + 2),
-      11,
-      Weight::Normal,
-      Alignment::Left,
-    );
-    let title_x = x + 14 + time_width + 10;
-    let height = text_layout(cr, &entry.title, 12, Weight::Semibold)
-      .pixel_size()
-      .1;
-    color(cr, 0xcdd6f4, 1.0);
-    label(
-      cr,
-      &entry.title,
-      (title_x, y + (22 - height) / 2, WIDTH - WEEK_LEFT - title_x),
-      12,
-      Weight::Semibold,
-      Alignment::Left,
-    );
-  }
+  // Hovering an event spells out its full title and time in a pill over the timeline, which
+  // moves to the top while the pointer is in the lower half.
+  let Some((entry, day)) = hovered else {
+    return Ok(());
+  };
+  let time = entry.time(day);
+  let (time_width, time_height) = text_layout(cr, &time, 11, Weight::Normal).pixel_size();
+  let (title_width, title_height) =
+    text_layout(cr, &entry.title, 12, Weight::Semibold).pixel_size();
+  let height = 28;
+  let title_x = 28 + time_width + 10;
+  let width = (title_x + title_width + 14).min(columns - 16);
+  let x = WEEK_COLUMNS_X + (columns - width) / 2;
+  let lower = (model.bar_pointer).is_some_and(|(_, y)| y > f64::from(top + WEEK_VIEW_HEIGHT / 2));
+  let y = if lower { top + 8 } else { bottom - 8 - height };
+  round(cr, x, y, width, height, f64::from(height) / 2.0);
+  color(cr, 0x11111b, 0.94);
+  cr.fill()?;
+  cr.arc(
+    f64::from(x + 16),
+    f64::from(y + height / 2),
+    4.0,
+    0.0,
+    std::f64::consts::TAU,
+  );
+  color(cr, entry.color, 1.0);
+  cr.fill()?;
+  color(cr, 0xa6adc8, 1.0);
+  label(
+    cr,
+    &time,
+    (x + 28, y + (height - time_height) / 2, time_width + 2),
+    11,
+    Weight::Normal,
+    Alignment::Left,
+  );
+  color(cr, 0xcdd6f4, 1.0);
+  label(
+    cr,
+    &entry.title,
+    (
+      x + title_x,
+      y + (height - title_height) / 2,
+      width - title_x - 14,
+    ),
+    12,
+    Weight::Semibold,
+    Alignment::Left,
+  );
   Ok(())
 }
 

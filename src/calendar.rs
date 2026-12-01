@@ -29,8 +29,10 @@ pub const GRID_DAYS: i32 = 42;
 const PADDING: i32 = 60;
 const DAY_SECONDS: i64 = 86_400;
 const DAY_MINUTES: i32 = 24 * 60;
-const COLORS: [u32; 8] = [
-  0x89b4fa, 0xa6e3a1, 0xfab387, 0xf5c2e7, 0x94e2d5, 0xf9e2af, 0xf38ba8, 0xb4befe,
+/// Sunlith's dark theme event fills, which stay readable under `#121212` text.
+const COLORS: [u32; 10] = [
+  0x8ec5ff, 0x9bd7a0, 0xd7a6e8, 0xffb870, 0xf4a3a3, 0x7fd3c8, 0xaeb8f5, 0xf7a6c8, 0xd2bbae,
+  0xcfd97a,
 ];
 
 /// An event as shown in the calendar, spanning local days `first` through `last`.
@@ -94,7 +96,6 @@ struct Snapshot {
 
 #[derive(Deserialize, Serialize)]
 struct Event {
-  calendar: String,
   title: String,
   span: Span,
 }
@@ -239,9 +240,10 @@ fn update(snapshot: &Snapshot) -> Update {
 }
 
 fn entry(event: &Event) -> Option<Entry> {
-  // FNV-1a keeps each calendar's color stable across restarts.
-  let hash = event.calendar.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-    (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+  // Java's string hash gives each title the color Sunlith shows for it.
+  let key = format!("event:{}", event.title.trim().to_lowercase());
+  let hash = (key.encode_utf16()).fold(0_i32, |hash, unit| {
+    hash.wrapping_mul(31).wrapping_add(i32::from(unit))
   });
   let (first, last, times, minutes, order) = match event.span {
     Span::Days(start, end) => (
@@ -273,7 +275,7 @@ fn entry(event: &Event) -> Option<Entry> {
     }
   };
   Some(Entry {
-    color: COLORS[hash as usize % COLORS.len()],
+    color: COLORS[hash.rem_euclid(COLORS.len() as i32) as usize],
     title: if event.title.trim().is_empty() {
       "Untitled".to_owned()
     } else {
@@ -341,7 +343,6 @@ fn fetch(from: i32, to: i32) -> Result<Snapshot, String> {
     for event in list::<RemoteEvent>("list_events", arguments)? {
       if let Some(span) = span(&event.start, &event.end) {
         events.push(Event {
-          calendar: calendar.id.clone(),
           title: event.title,
           span,
         });
