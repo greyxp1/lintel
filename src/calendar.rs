@@ -28,6 +28,7 @@ pub const GRID_DAYS: i32 = 42;
 /// Days fetched on each side of the browsed grid's middle, well within Sunlith's 366 day limit.
 const PADDING: i32 = 60;
 const DAY_SECONDS: i64 = 86_400;
+const DAY_MINUTES: i32 = 24 * 60;
 const COLORS: [u32; 8] = [
   0x89b4fa, 0xa6e3a1, 0xfab387, 0xf5c2e7, 0x94e2d5, 0xf9e2af, 0xf38ba8, 0xb4befe,
 ];
@@ -39,12 +40,29 @@ pub struct Entry {
   pub first: i32,
   pub last: i32,
   times: Option<(String, String)>,
+  /// The start minute on `first` and the exclusive end minute on `last`.
+  minutes: (i32, i32),
   order: i64,
 }
 
 impl Entry {
   pub fn covers(&self, day: i32) -> bool {
     (self.first..=self.last).contains(&day)
+  }
+
+  pub fn all_day(&self) -> bool {
+    self.times.is_none()
+  }
+
+  /// Returns the minutes of `day` the event covers.
+  pub fn minutes(&self, day: i32) -> (i32, i32) {
+    let start = if day == self.first { self.minutes.0 } else { 0 };
+    let end = if day == self.last {
+      self.minutes.1
+    } else {
+      DAY_MINUTES
+    };
+    (start, end.max(start))
   }
 
   pub fn time(&self, day: i32) -> String {
@@ -131,6 +149,11 @@ pub fn today() -> i32 {
     .ok()
     .and_then(|now| local_day(&now))
     .unwrap_or_default()
+}
+
+/// Returns the Sunday that starts the week of `day`, since day 0 was a Thursday.
+pub fn week_start(day: i32) -> i32 {
+  day - (day + 4).rem_euclid(7)
 }
 
 fn cache_path() -> PathBuf {
@@ -220,18 +243,31 @@ fn entry(event: &Event) -> Option<Entry> {
   let hash = event.calendar.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
     (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
   });
-  let (first, last, times, order) = match event.span {
-    Span::Days(start, end) => (start, (end - 1).max(start), None, i64::from(start)),
+  let (first, last, times, minutes, order) = match event.span {
+    Span::Days(start, end) => (
+      start,
+      (end - 1).max(start),
+      None,
+      (0, DAY_MINUTES),
+      i64::from(start),
+    ),
     Span::Time(start, end) => {
       let local = |time: i64| DateTime::from_unix_local(time).ok();
       let clock = |time: &DateTime| time.format("%-I:%M %p").ok().map(String::from);
+      let minute = |time: &DateTime| time.hour() * 60 + time.minute();
       let (begin, finish) = (local(start)?, local(end.max(start))?);
       // The end is exclusive, so an event ending at midnight stays on the previous day.
-      let last = local((end - 1).max(start))?;
+      let last = local_day(&local((end - 1).max(start))?)?;
+      let end_minute = if local_day(&finish)? > last {
+        DAY_MINUTES
+      } else {
+        minute(&finish)
+      };
       (
         local_day(&begin)?,
-        local_day(&last)?,
+        last,
         Some((clock(&begin)?, clock(&finish)?)),
+        (minute(&begin), end_minute),
         start,
       )
     }
@@ -246,6 +282,7 @@ fn entry(event: &Event) -> Option<Entry> {
     first,
     last,
     times,
+    minutes,
     order,
   })
 }

@@ -207,6 +207,18 @@ pub enum Panel {
   Time,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CalendarView {
+  #[default]
+  Month,
+  Week,
+}
+
+const CALENDAR_VIEWS: [(CalendarView, &str, i32); 2] = [
+  (CalendarView::Month, "Month", 52),
+  (CalendarView::Week, "Week", 46),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
   Bar,
@@ -562,10 +574,13 @@ pub struct Model {
   pub picker: crate::picker::Picker,
   offset: usize,
   history_tab: NoticeSection,
-  /// The browsed calendar month relative to the current one, so the panel follows month changes.
+  calendar_view: CalendarView,
+  /// The browsed month or week relative to the current one, so the panel follows date changes.
   calendar_offset: i32,
   /// The day shown in the agenda, or today when unset.
   selected_day: Option<i32>,
+  /// The week timeline's scroll position in pixels.
+  week_scroll: i32,
   pub(crate) calendar: crate::calendar::Update,
 }
 
@@ -841,6 +856,7 @@ impl Model {
     self.offset = 0;
     self.calendar_offset = 0;
     self.selected_day = None;
+    self.week_scroll = default_week_scroll();
     self.confirmation = None;
     self.seek_preview = None;
     self.queue_drag = None;
@@ -915,15 +931,242 @@ impl Model {
     Some((crate::calendar::local_day(&now)?, first, start))
   }
 
+  /// Returns the first day of the browsed week.
+  fn calendar_week(&self) -> i32 {
+    crate::calendar::week_start(crate::calendar::today()) + 7 * self.calendar_offset
+  }
+
+  fn week_view(&self) -> bool {
+    self.panel == Panel::Time && self.calendar_view == CalendarView::Week
+  }
+
+  fn calendar_title(&self) -> Option<String> {
+    let format = |date: &DateTime, format: &str| date.format(format).ok().map(String::from);
+    if self.calendar_view == CalendarView::Month {
+      return format(&self.calendar_month()?.1, "%B %Y");
+    }
+    let start = self.calendar_week();
+    let (first, last) = (
+      crate::calendar::date(start)?,
+      crate::calendar::date(start + 6)?,
+    );
+    Some(if first.month() == last.month() {
+      format(&first, "%B %Y")?
+    } else if first.year() == last.year() {
+      format!("{} - {}", format(&first, "%b")?, format(&last, "%b %Y")?)
+    } else {
+      format!("{} - {}", format(&first, "%b %Y")?, format(&last, "%b %Y")?)
+    })
+  }
+
+  fn calendar_header(&self) -> CalendarHeader {
+    let (left, right) = if self.week_view() {
+      (WEEK_LEFT, WIDTH - WEEK_LEFT)
+    } else {
+      (PANEL_X + 12, PANEL_X + PANEL_WIDTH - 12)
+    };
+    let next = right - CALENDAR_NAV_SIZE;
+    let previous = next - CALENDAR_NAV_SIZE;
+    let tabs = previous - 6 - CALENDAR_VIEWS.iter().map(|view| view.2).sum::<i32>();
+    CalendarHeader {
+      left,
+      today: tabs - 6 - TODAY_WIDTH,
+      tabs,
+      previous,
+      next,
+    }
+  }
+
+  /// Yields each view tab's view, name, x and width.
+  fn calendar_tabs(&self) -> impl Iterator<Item = (CalendarView, &'static str, i32, i32)> + use<> {
+    let mut x = self.calendar_header().tabs;
+    CALENDAR_VIEWS.into_iter().map(move |(view, name, width)| {
+      x += width;
+      (view, name, x - width, width)
+    })
+  }
+
+  /// Switches views while keeping the browsed or selected day in sight.
+  fn show_calendar_view(&mut self, view: CalendarView) -> Option<Action> {
+    if view == self.calendar_view {
+      return None;
+    }
+    let today = crate::calendar::today();
+    let day = if view == CalendarView::Week {
+      let (_, first, _) = self.calendar_month()?;
+      let in_month = |day: &i32| {
+        crate::calendar::date(*day)
+          .is_some_and(|date| (date.year(), date.month()) == (first.year(), first.month()))
+      };
+      match self.selected_day.filter(in_month) {
+        Some(day) => day,
+        None if self.calendar_offset == 0 => today,
+        None => crate::calendar::local_day(&first)?,
+      }
+    } else {
+      let start = self.calendar_week();
+      let week = start..start + 7;
+      // The middle day's month holds most of the week.
+      [Some(today), self.selected_day]
+        .into_iter()
+        .flatten()
+        .find(|day| week.contains(day))
+        .unwrap_or(start + 3)
+    };
+    self.calendar_offset = if view == CalendarView::Week {
+      (crate::calendar::week_start(day) - crate::calendar::week_start(today)) / 7
+    } else {
+      let (date, now) = (crate::calendar::date(day)?, DateTime::now_local().ok()?);
+      date.year() * 12 + date.month() - now.year() * 12 - now.month()
+    };
+    self.calendar_view = view;
+    self.offset = 0;
+    self.week_scroll = default_week_scroll();
+    self.sync_calendar(false)
+  }
+
+  /// Lays out the browsed week's all-day chips and returns them with the band's row count.
+  fn week_chips(&self) -> (Vec<WeekItem>, i32) {
+    let start = self.calendar_week();
+    let mut lanes: Vec<i32> = Vec::new();
+    let mut placed = Vec::new();
+    for (index, entry) in self.calendar.entries.iter().enumerate() {
+      if !entry.all_day() || entry.last < start || entry.first >= start + 7 {
+        continue;
+      }
+      let (from, to) = (
+        entry.first.max(start) - start,
+        entry.last.min(start + 6) - start,
+      );
+      let lane = lanes.iter().position(|&end| end < from).unwrap_or_else(|| {
+        lanes.push(0);
+        lanes.len() - 1
+      });
+      lanes[lane] = to;
+      placed.push((index, from, to, lane));
+    }
+    let overflow = lanes.len() > ALL_DAY_ROWS;
+    let visible = if overflow {
+      ALL_DAY_ROWS - 1
+    } else {
+      lanes.len()
+    };
+    let mut hidden = [0; 7];
+    let mut items = Vec::new();
+    for (index, from, to, lane) in placed {
+      if lane >= visible {
+        for count in &mut hidden[from as usize..=to as usize] {
+          *count += 1;
+        }
+        continue;
+      }
+      items.push(WeekItem {
+        x: WEEK_COLUMNS_X + from * WEEK_COLUMN + 1,
+        y: ALL_DAY_Y + lane as i32 * ALL_DAY_ROW,
+        width: (to - from + 1) * WEEK_COLUMN - 3,
+        height: ALL_DAY_ROW - 2,
+        entry: Some(index),
+        day: start + from,
+        hidden: 0,
+      });
+    }
+    for (column, count) in (0..).zip(hidden) {
+      if count > 0 {
+        items.push(WeekItem {
+          x: WEEK_COLUMNS_X + column * WEEK_COLUMN + 1,
+          y: ALL_DAY_Y + visible as i32 * ALL_DAY_ROW,
+          width: WEEK_COLUMN - 3,
+          height: ALL_DAY_ROW - 2,
+          entry: None,
+          day: start + column,
+          hidden: count,
+        });
+      }
+    }
+    (items, lanes.len().min(ALL_DAY_ROWS) as i32)
+  }
+
+  fn week_grid_top(&self) -> i32 {
+    let rows = self.week_chips().1;
+    ALL_DAY_Y + if rows > 0 { rows * ALL_DAY_ROW + 4 } else { 0 }
+  }
+
+  /// Lays out the browsed week's timed events, with `y` measured from midnight.
+  fn week_blocks(&self) -> Vec<WeekItem> {
+    let start = self.calendar_week();
+    let mut items = Vec::new();
+    for column in 0..7 {
+      let day = start + column;
+      let mut events: Vec<_> = (self.calendar.entries.iter().enumerate())
+        .filter(|(_, entry)| !entry.all_day() && entry.covers(day))
+        .map(|(index, entry)| {
+          let (from, to) = entry.minutes(day);
+          (from, to.max(from + MIN_EVENT_MINUTES), index)
+        })
+        .collect();
+      events.sort_by_key(|&(from, to, index)| (from, -to, index));
+      let mut cluster = Vec::new();
+      let mut lanes: Vec<i32> = Vec::new();
+      for (from, to, index) in events {
+        if lanes.iter().all(|&end| end <= from) {
+          place_week_cluster(&mut items, &mut cluster, lanes.len(), column, day);
+          lanes.clear();
+        }
+        let lane = lanes
+          .iter()
+          .position(|&end| end <= from)
+          .unwrap_or_else(|| {
+            lanes.push(0);
+            lanes.len() - 1
+          });
+        lanes[lane] = to;
+        cluster.push((from, to, index, lane));
+      }
+      place_week_cluster(&mut items, &mut cluster, lanes.len(), column, day);
+    }
+    items
+  }
+
+  /// Returns the hovered week event and the day it is shown on.
+  fn week_hover(&self) -> Option<(&crate::calendar::Entry, i32)> {
+    let (x, y) = self.bar_pointer?;
+    let hit = |item: &WeekItem, top: i32| {
+      item
+        .entry
+        .filter(|_| inside(Some((x, y)), item.x, top + item.y, item.width, item.height))
+    };
+    let top = self.week_grid_top();
+    let found = if (top..top + WEEK_VIEW_HEIGHT).contains(&(y as i32)) {
+      let top = top - self.week_scroll;
+      self
+        .week_blocks()
+        .into_iter()
+        .find_map(|item| Some((hit(&item, top)?, item.day)))
+    } else {
+      (self.week_chips().0.into_iter()).find_map(|item| Some((hit(&item, 0)?, item.day)))
+    };
+    found.map(|(index, day)| (&self.calendar.entries[index], day))
+  }
+
   /// Requests the browsed grid's events when `always` is set or they were not fetched yet.
   fn sync_calendar(&self, always: bool) -> Option<Action> {
-    let (_, _, start) = self.calendar_month()?;
+    let start = if self.calendar_view == CalendarView::Week {
+      // Fetch the same window as a month grid, centered on the week.
+      self.calendar_week() - (crate::calendar::GRID_DAYS - 7) / 2
+    } else {
+      self.calendar_month()?.2
+    };
     let (from, to) = self.calendar.range;
     (always || start < from || start + crate::calendar::GRID_DAYS > to)
       .then_some(Action::Calendar(start))
   }
 
   pub fn scroll(&mut self, amount: f64, x: i32, y: i32) {
+    if self.week_view() {
+      self.week_scroll =
+        (self.week_scroll + (amount * 2.0).round() as i32).clamp(0, WEEK_MAX_SCROLL);
+      return;
+    }
     if self.lyrics_view() && !(LYRICS_TOP..LYRICS_BOTTOM).contains(&y) {
       return;
     }
@@ -1153,6 +1396,11 @@ impl Model {
     self.panel == Panel::Music && self.signed_in
   }
 
+  /// Whether the panel spans the music panel's width instead of the header's.
+  pub fn wide_panel(&self) -> bool {
+    self.wide_music() || self.week_view()
+  }
+
   pub fn bar_height(&self) -> i32 {
     if !self.bar_visible && self.volume_feedback.is_none() {
       return REVEAL_HEIGHT;
@@ -1195,6 +1443,7 @@ impl Model {
       Panel::History if self.clearable() => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
       Panel::History => HISTORY_TOP + 7 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
       Panel::Tray => PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
+      Panel::Time if self.week_view() => self.week_grid_top() + WEEK_VIEW_HEIGHT + WEEK_FOOTER,
       Panel::Time => AGENDA_Y + self.count().clamp(1, AGENDA_ROWS) as i32 * AGENDA_ROW + 6,
     }
   }
@@ -1452,6 +1701,12 @@ impl Model {
   pub fn scroll_focused_panel(&mut self, down: bool) -> bool {
     if self.panel == Panel::None || self.confirmation.is_some() {
       return false;
+    }
+    if self.week_view() {
+      let previous = self.week_scroll;
+      self.week_scroll =
+        (previous + if down { WEEK_HOUR } else { -WEEK_HOUR }).clamp(0, WEEK_MAX_SCROLL);
+      return previous != self.week_scroll;
     }
     let previous = (self.offset, self.search_row, self.lyrics_scrolled);
     if !self.move_search_focus(down) {
@@ -1913,16 +2168,29 @@ impl Model {
         if right {
           return None;
         }
-        let (_, first, start) = self.calendar_month()?;
         let shift = if (CALENDAR_NAV_Y..CALENDAR_NAV_Y + CALENDAR_NAV_SIZE).contains(&y) {
-          if (CALENDAR_PREVIOUS_X..CALENDAR_PREVIOUS_X + CALENDAR_NAV_SIZE).contains(&x) {
+          let header = self.calendar_header();
+          if let Some((view, ..)) = self
+            .calendar_tabs()
+            .find(|&(_, _, tab_x, width)| (tab_x..tab_x + width).contains(&x))
+          {
+            return self.show_calendar_view(view);
+          } else if (header.previous..header.previous + CALENDAR_NAV_SIZE).contains(&x) {
             -1
-          } else if (CALENDAR_NEXT_X..CALENDAR_NEXT_X + CALENDAR_NAV_SIZE).contains(&x) {
+          } else if (header.next..header.next + CALENDAR_NAV_SIZE).contains(&x) {
             1
+          } else if self.calendar_offset != 0
+            && (header.today..header.today + TODAY_WIDTH).contains(&x)
+          {
+            self.selected_day = None;
+            -self.calendar_offset
           } else {
             return None;
           }
-        } else if (CALENDAR_X..CALENDAR_X + 7 * CALENDAR_CELL).contains(&x)
+        } else if self.calendar_view == CalendarView::Week {
+          return None;
+        } else if let Some((_, first, start)) = self.calendar_month()
+          && (CALENDAR_X..CALENDAR_X + 7 * CALENDAR_CELL).contains(&x)
           && (CALENDAR_Y..CALENDAR_Y + 6 * CALENDAR_ROW).contains(&y)
         {
           let day = start + (y - CALENDAR_Y) / CALENDAR_ROW * 7 + (x - CALENDAR_X) / CALENDAR_CELL;
@@ -1967,8 +2235,7 @@ impl Model {
 const SLIDER_X: i32 = PANEL_X + 135;
 const CALENDAR_NAV_Y: i32 = PANEL_Y + 10;
 const CALENDAR_NAV_SIZE: i32 = 28;
-const CALENDAR_NEXT_X: i32 = PANEL_X + PANEL_WIDTH - 12 - CALENDAR_NAV_SIZE;
-const CALENDAR_PREVIOUS_X: i32 = CALENDAR_NEXT_X - CALENDAR_NAV_SIZE - 4;
+const TODAY_WIDTH: i32 = 46;
 const CALENDAR_CELL: i32 = 48;
 const CALENDAR_X: i32 = PANEL_X + (PANEL_WIDTH - 7 * CALENDAR_CELL) / 2;
 const CALENDAR_WEEKDAYS_Y: i32 = PANEL_Y + 48;
@@ -1979,6 +2246,104 @@ const CALENDAR_DIVIDER_Y: i32 = CALENDAR_Y + 6 * CALENDAR_ROW + 6;
 const AGENDA_Y: i32 = CALENDAR_DIVIDER_Y + 9;
 const AGENDA_ROW: i32 = 38;
 const AGENDA_ROWS: usize = 4;
+const WEEKDAYS: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+/// The week view widens to the music panel's edges.
+const WEEK_LEFT: i32 = MUSIC_PANEL_X + 12;
+const WEEK_GUTTER: i32 = 38;
+const WEEK_COLUMNS_X: i32 = WEEK_LEFT + WEEK_GUTTER;
+const WEEK_COLUMN: i32 = (WIDTH - WEEK_LEFT - WEEK_COLUMNS_X) / 7;
+const WEEK_WEEKDAYS_Y: i32 = PANEL_Y + 46;
+const WEEK_DATE_Y: i32 = PANEL_Y + 62;
+const WEEK_DATE: i32 = 24;
+const ALL_DAY_Y: i32 = PANEL_Y + 92;
+const ALL_DAY_ROW: i32 = 20;
+const ALL_DAY_ROWS: usize = 3;
+const WEEK_HOUR: i32 = 40;
+const WEEK_VIEW_HEIGHT: i32 = 8 * WEEK_HOUR;
+const WEEK_MAX_SCROLL: i32 = 24 * WEEK_HOUR - WEEK_VIEW_HEIGHT;
+const WEEK_FOOTER: i32 = 32;
+/// Short events stretch to this length so their titles stay readable.
+const MIN_EVENT_MINUTES: i32 = 24;
+/// Overlapping events split a day into at most this many lanes before collapsing into `+N`.
+const WEEK_LANES: usize = 3;
+
+struct CalendarHeader {
+  left: i32,
+  today: i32,
+  tabs: i32,
+  previous: i32,
+  next: i32,
+}
+
+/// A week event chip, or a `+N` badge for hidden events when `entry` is unset.
+struct WeekItem {
+  x: i32,
+  y: i32,
+  width: i32,
+  height: i32,
+  entry: Option<usize>,
+  day: i32,
+  hidden: usize,
+}
+
+/// Opens the week timeline at 07:00, or at the current hour when that is later.
+fn default_week_scroll() -> i32 {
+  let hour = DateTime::now_local().map_or(0, |now| now.hour());
+  (hour.max(7) * WEEK_HOUR).min(WEEK_MAX_SCROLL)
+}
+
+/// Places one cluster of overlapping events side by side in their day's column.
+fn place_week_cluster(
+  items: &mut Vec<WeekItem>,
+  cluster: &mut Vec<(i32, i32, usize, usize)>,
+  lanes: usize,
+  column: i32,
+  day: i32,
+) {
+  let shown = if lanes > WEEK_LANES {
+    WEEK_LANES - 1
+  } else {
+    lanes
+  };
+  let width = (WEEK_COLUMN - 3) / lanes.clamp(1, WEEK_LANES) as i32;
+  let left = WEEK_COLUMNS_X + column * WEEK_COLUMN + 1;
+  let y = |minute: i32| minute * WEEK_HOUR / 60;
+  let mut hidden = 0;
+  let mut hidden_from = i32::MAX;
+  for (from, to, index, lane) in cluster.drain(..) {
+    if lane >= shown {
+      hidden += 1;
+      hidden_from = hidden_from.min(from);
+      continue;
+    }
+    items.push(WeekItem {
+      x: left + lane as i32 * width,
+      y: y(from) + 1,
+      width: width - 1,
+      height: y(to) - y(from) - 2,
+      entry: Some(index),
+      day,
+      hidden: 0,
+    });
+  }
+  if hidden > 0 {
+    items.push(WeekItem {
+      x: left + shown as i32 * width,
+      y: y(hidden_from) + 1,
+      width: width - 1,
+      height: 18,
+      entry: None,
+      day,
+      hidden,
+    });
+  }
+}
+
+fn hour_label(hour: i32) -> String {
+  let suffix = if hour < 12 { 'a' } else { 'p' };
+  format!("{}{suffix}", (hour + 11) % 12 + 1)
+}
+
 const MONITOR_X: i32 = PANEL_X + PANEL_WIDTH - 40;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PopupTarget {
@@ -4054,34 +4419,131 @@ fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo
   cr.restore()
 }
 
-fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
-  let Some((today, first, start)) = model.calendar_month() else {
-    return Ok(());
-  };
-  let left = PANEL_X + 12;
-  if let Ok(title) = first.format("%B %Y") {
-    let height = text_layout(cr, &title, 14, Weight::Semibold).pixel_size().1;
+/// Paints a label vertically centered in a calendar header control.
+fn header_label(
+  cr: &Context,
+  text: &str,
+  rect: (i32, i32),
+  size: i32,
+  weight: Weight,
+  align: Alignment,
+) {
+  let height = text_layout(cr, text, size, weight).pixel_size().1;
+  let y = CALENDAR_NAV_Y + (CALENDAR_NAV_SIZE - height) / 2;
+  label(cr, text, (rect.0, y, rect.1), size, weight, align);
+}
+
+fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
+  let header = model.calendar_header();
+  let away = model.calendar_offset != 0;
+  if let Some(title) = model.calendar_title() {
+    let end = if away { header.today } else { header.tabs };
     color(cr, 0xcdd6f4, 1.0);
-    label(
+    // The compact month header leaves room for the longest month at 13px.
+    header_label(
       cr,
       &title,
-      (
-        left,
-        CALENDAR_NAV_Y + (CALENDAR_NAV_SIZE - height) / 2,
-        CALENDAR_PREVIOUS_X - left,
-      ),
-      14,
+      (header.left, end - 6 - header.left),
+      13,
       Weight::Semibold,
       Alignment::Left,
     );
   }
-  calendar_chevron(cr, model, CALENDAR_PREVIOUS_X, false)?;
-  calendar_chevron(cr, model, CALENDAR_NEXT_X, true)?;
+  if away {
+    let hovered = inside(
+      model.bar_pointer,
+      header.today,
+      CALENDAR_NAV_Y,
+      TODAY_WIDTH,
+      CALENDAR_NAV_SIZE,
+    );
+    round(
+      cr,
+      header.today,
+      CALENDAR_NAV_Y,
+      TODAY_WIDTH,
+      CALENDAR_NAV_SIZE,
+      7.0,
+    );
+    color(cr, 0xcdd6f4, if hovered { 0.15 } else { 0.07 });
+    cr.fill()?;
+    color(cr, if hovered { 0xcdd6f4 } else { 0xa6adc8 }, 1.0);
+    header_label(
+      cr,
+      "Today",
+      (header.today, TODAY_WIDTH),
+      12,
+      Weight::Semibold,
+      Alignment::Center,
+    );
+  }
+  let track = header.previous - 6 - header.tabs;
+  round(
+    cr,
+    header.tabs,
+    CALENDAR_NAV_Y,
+    track,
+    CALENDAR_NAV_SIZE,
+    8.0,
+  );
+  color(cr, 0xcdd6f4, 0.06);
+  cr.fill()?;
+  for (view, name, x, width) in model.calendar_tabs() {
+    let selected = model.calendar_view == view;
+    let hovered = inside(
+      model.bar_pointer,
+      x,
+      CALENDAR_NAV_Y,
+      width,
+      CALENDAR_NAV_SIZE,
+    );
+    if selected || hovered {
+      round(
+        cr,
+        x + 3,
+        CALENDAR_NAV_Y + 3,
+        width - 6,
+        CALENDAR_NAV_SIZE - 6,
+        6.0,
+      );
+      if selected {
+        color(cr, 0xcba6f7, 0.20);
+      } else {
+        color(cr, 0xcdd6f4, 0.07);
+      }
+      cr.fill()?;
+    }
+    color(
+      cr,
+      if selected || hovered {
+        0xcdd6f4
+      } else {
+        0xa6adc8
+      },
+      1.0,
+    );
+    let weight = if selected {
+      Weight::Semibold
+    } else {
+      Weight::Normal
+    };
+    header_label(cr, name, (x, width), 12, weight, Alignment::Center);
+  }
+  calendar_chevron(cr, model, header.previous, false)?;
+  calendar_chevron(cr, model, header.next, true)
+}
+
+fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
+  paint_calendar_header(cr, model)?;
+  if model.calendar_view == CalendarView::Week {
+    return paint_week(cr, model);
+  }
+  let Some((today, first, start)) = model.calendar_month() else {
+    return Ok(());
+  };
+  let left = PANEL_X + 12;
   color(cr, 0xa6adc8, 1.0);
-  for (column, name) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
-    .into_iter()
-    .enumerate()
-  {
+  for (column, name) in WEEKDAYS.into_iter().enumerate() {
     label(
       cr,
       name,
@@ -4213,6 +4675,207 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       (left + 12, y + 21, PANEL_WIDTH - 36),
       11,
       Weight::Normal,
+      Alignment::Left,
+    );
+  }
+  Ok(())
+}
+
+fn paint_week_item(
+  cr: &Context,
+  model: &Model,
+  item: &WeekItem,
+  top: i32,
+  hovered: Option<(&crate::calendar::Entry, i32)>,
+) -> cairo::Result<()> {
+  let y = top + item.y;
+  let radius = 6.0_f64.min(f64::from(item.height.min(item.width)) / 2.0);
+  let Some(entry) = item.entry.map(|index| &model.calendar.entries[index]) else {
+    round(cr, item.x, y, item.width, item.height, radius);
+    color(cr, 0xcdd6f4, 0.1);
+    cr.fill()?;
+    let text = format!("+{}", item.hidden);
+    let height = text_layout(cr, &text, 10, Weight::Semibold).pixel_size().1;
+    color(cr, 0xa6adc8, 1.0);
+    label(
+      cr,
+      &text,
+      (item.x, y + (item.height - height) / 2, item.width),
+      10,
+      Weight::Semibold,
+      Alignment::Center,
+    );
+    return Ok(());
+  };
+  let active = hovered.is_some_and(|(hover, day)| std::ptr::eq(hover, entry) && day == item.day);
+  cr.save()?;
+  round(cr, item.x, y, item.width, item.height, radius);
+  cr.clip_preserve();
+  color(cr, entry.color, if active { 0.38 } else { 0.24 });
+  cr.fill()?;
+  color(cr, entry.color, 1.0);
+  cr.rectangle(f64::from(item.x), f64::from(y), 3.0, f64::from(item.height));
+  cr.fill()?;
+  let width = item.width - 8;
+  // Lanes too narrow for a letter stay plain, and hovering still names them.
+  if width >= 20 {
+    let height = text_layout(cr, &entry.title, 11, Weight::Semibold)
+      .pixel_size()
+      .1;
+    let title_y = if item.height < 22 {
+      y + (item.height - height) / 2
+    } else {
+      y + 3
+    };
+    color(cr, 0xcdd6f4, 1.0);
+    label(
+      cr,
+      &entry.title,
+      (item.x + 6, title_y, width),
+      11,
+      Weight::Semibold,
+      Alignment::Left,
+    );
+    if item.height >= 34 && !entry.all_day() {
+      color(cr, 0xa6adc8, 1.0);
+      label(
+        cr,
+        &entry.time(item.day),
+        (item.x + 6, y + 18, width),
+        10,
+        Weight::Normal,
+        Alignment::Left,
+      );
+    }
+  }
+  cr.restore()
+}
+
+fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
+  let start = model.calendar_week();
+  let today = crate::calendar::today();
+  let hovered = model.week_hover();
+  for (column, name) in (0..).zip(WEEKDAYS) {
+    let day = start + column;
+    let x = WEEK_COLUMNS_X + column * WEEK_COLUMN;
+    color(cr, if day == today { 0xcba6f7 } else { 0xa6adc8 }, 1.0);
+    label(
+      cr,
+      name,
+      (x, WEEK_WEEKDAYS_Y, WEEK_COLUMN),
+      11,
+      Weight::Semibold,
+      Alignment::Center,
+    );
+    let Some(date) = crate::calendar::date(day) else {
+      continue;
+    };
+    let weight = if day == today {
+      let circle_x = x + (WEEK_COLUMN - WEEK_DATE) / 2;
+      let radius = f64::from(WEEK_DATE / 2);
+      round(cr, circle_x, WEEK_DATE_Y, WEEK_DATE, WEEK_DATE, radius);
+      color(cr, 0xcba6f7, 1.0);
+      cr.fill()?;
+      color(cr, 0x1e1e2e, 1.0);
+      Weight::Bold
+    } else {
+      color(cr, 0xcdd6f4, 1.0);
+      Weight::Normal
+    };
+    let text = date.day_of_month().to_string();
+    let height = text_layout(cr, &text, 12, weight).pixel_size().1;
+    label(
+      cr,
+      &text,
+      (x, WEEK_DATE_Y + (WEEK_DATE - height) / 2, WEEK_COLUMN),
+      12,
+      weight,
+      Alignment::Center,
+    );
+  }
+  for chip in &model.week_chips().0 {
+    paint_week_item(cr, model, chip, 0, hovered)?;
+  }
+  let top = model.week_grid_top();
+  cr.save()?;
+  cr.rectangle(
+    f64::from(WEEK_LEFT),
+    f64::from(top),
+    f64::from(WIDTH - 2 * WEEK_LEFT),
+    f64::from(WEEK_VIEW_HEIGHT),
+  );
+  cr.clip();
+  let origin = top - model.week_scroll;
+  let first_hour = model.week_scroll / WEEK_HOUR;
+  for hour in first_hour..(first_hour + WEEK_VIEW_HEIGHT / WEEK_HOUR + 1).min(24) {
+    let y = origin + hour * WEEK_HOUR;
+    color(cr, 0xa6adc8, 0.8);
+    label(
+      cr,
+      &hour_label(hour),
+      (WEEK_LEFT, y + 2, WEEK_GUTTER - 8),
+      10,
+      Weight::Normal,
+      Alignment::Right,
+    );
+    for column in 0..7 {
+      let x = WEEK_COLUMNS_X + column * WEEK_COLUMN;
+      round(cr, x, y, WEEK_COLUMN - 1, WEEK_HOUR - 1, 6.0);
+      if start + column == today {
+        color(cr, 0xcba6f7, 0.07);
+      } else {
+        color(cr, 0xcdd6f4, 0.035);
+      }
+      cr.fill()?;
+    }
+  }
+  for block in &model.week_blocks() {
+    paint_week_item(cr, model, block, origin, hovered)?;
+  }
+  if (start..start + 7).contains(&today)
+    && let Ok(now) = DateTime::now_local()
+  {
+    let y = origin + (now.hour() * 60 + now.minute()) * WEEK_HOUR / 60;
+    let x = WEEK_COLUMNS_X + (today - start) * WEEK_COLUMN;
+    round(cr, x, y - 1, WEEK_COLUMN - 1, 2, 1.0);
+    color(cr, 0xcba6f7, 1.0);
+    cr.fill()?;
+  }
+  cr.restore()?;
+  // Hovering an event spells out its full title and time below the timeline.
+  if let Some((entry, day)) = hovered {
+    let (x, y) = (WEEK_LEFT + 4, top + WEEK_VIEW_HEIGHT + 4);
+    cr.arc(
+      f64::from(x + 4),
+      f64::from(y + 11),
+      4.0,
+      0.0,
+      std::f64::consts::TAU,
+    );
+    color(cr, entry.color, 1.0);
+    cr.fill()?;
+    let time = entry.time(day);
+    let (time_width, height) = text_layout(cr, &time, 11, Weight::Normal).pixel_size();
+    color(cr, 0xa6adc8, 1.0);
+    label(
+      cr,
+      &time,
+      (x + 14, y + (22 - height) / 2, time_width + 2),
+      11,
+      Weight::Normal,
+      Alignment::Left,
+    );
+    let title_x = x + 14 + time_width + 10;
+    let height = text_layout(cr, &entry.title, 12, Weight::Semibold)
+      .pixel_size()
+      .1;
+    color(cr, 0xcdd6f4, 1.0);
+    label(
+      cr,
+      &entry.title,
+      (title_x, y + (22 - height) / 2, WIDTH - WEEK_LEFT - title_x),
+      12,
+      Weight::Semibold,
       Alignment::Left,
     );
   }
@@ -4356,7 +5019,7 @@ fn paint_popup(
   Ok(())
 }
 
-pub(crate) fn bar_outline(cr: &Context, height: i32, wide_music: bool) {
+pub(crate) fn bar_outline(cr: &Context, height: i32, wide: bool) {
   let start = f64::from(HEADER_X);
   let width = f64::from(WIDTH - HEADER_X);
   let wing = f64::from(WING);
@@ -4364,14 +5027,14 @@ pub(crate) fn bar_outline(cr: &Context, height: i32, wide_music: bool) {
   cr.line_to(width, 0.0);
   cr.curve_to(width - wing, 0.0, width - wing, 17.0, width - wing, 21.0);
   if height > HEIGHT {
-    let (left, right) = if wide_music {
+    let (left, right) = if wide {
       (f64::from(MUSIC_PANEL_X), f64::from(WIDTH - MUSIC_PANEL_X))
     } else {
       (start + wing, width - wing)
     };
     let bottom = f64::from(height);
     let radius = 15.0;
-    if wide_music {
+    if wide {
       cr.curve_to(
         width - wing,
         32.0,
@@ -4405,7 +5068,7 @@ pub(crate) fn bar_outline(cr: &Context, height: i32, wide_music: bool) {
       std::f64::consts::FRAC_PI_2,
       std::f64::consts::PI,
     );
-    if wide_music {
+    if wide {
       cr.arc(
         left + radius,
         40.0 + radius,
@@ -4515,7 +5178,7 @@ impl BarRegion {
 
 fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
   let width = f64::from(WIDTH);
-  bar_outline(cr, model.bar_height(), model.wide_music());
+  bar_outline(cr, model.bar_height(), model.wide_panel());
   let outline = cr.copy_path()?;
   cr.save()?;
   cr.rectangle(

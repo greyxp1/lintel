@@ -1005,7 +1005,7 @@ impl Desktop {
       let left = (WIDTH - ui::PANEL_WIDTH) / 2;
       let header = (left, 0, ui::PANEL_WIDTH, visible_height.min(HEIGHT));
       let panel = if visible_height > HEIGHT {
-        let left = if model.wide_music() { ui::WING } else { left };
+        let left = if model.wide_panel() { ui::WING } else { left };
         (left, HEIGHT, WIDTH - 2 * left, visible_height - HEIGHT)
       } else {
         (0, 0, 0, 0)
@@ -1029,7 +1029,7 @@ impl Desktop {
       .motion
       .as_ref()
       .filter(|motion| motion.closing.is_some())
-      .map_or(model.wide_music(), |motion| motion.wide);
+      .map_or(model.wide_panel(), |motion| motion.wide);
     let blur_size = if kind == Layer::Bar {
       (visible_height, outline_height, wide)
     } else if kind == Layer::Picker {
