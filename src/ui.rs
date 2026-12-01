@@ -387,6 +387,8 @@ pub enum Action {
   Invoke(u32, String),
   Tray(Address, &'static str),
   Picker(crate::picker::Command),
+  /// Fetches the calendar grid starting at this day number.
+  Calendar(i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -562,6 +564,9 @@ pub struct Model {
   history_tab: NoticeSection,
   /// The browsed calendar month relative to the current one, so the panel follows month changes.
   calendar_offset: i32,
+  /// The day shown in the agenda, or today when unset.
+  selected_day: Option<i32>,
+  pub(crate) calendar: crate::calendar::Update,
 }
 
 impl Model {
@@ -835,6 +840,7 @@ impl Model {
     self.audio_hover = Default::default();
     self.offset = 0;
     self.calendar_offset = 0;
+    self.selected_day = None;
     self.confirmation = None;
     self.seek_preview = None;
     self.queue_drag = None;
@@ -881,8 +887,40 @@ impl Model {
         MusicTab::Search => self.search_results.len(),
       },
       Panel::Audio => self.app_streams().count(),
-      _ => 0,
+      Panel::Time => self.day_events(self.calendar_day()).count(),
+      Panel::None => 0,
     }
+  }
+
+  fn calendar_day(&self) -> i32 {
+    self.selected_day.unwrap_or_else(crate::calendar::today)
+  }
+
+  fn day_events(&self, day: i32) -> impl Iterator<Item = &crate::calendar::Entry> {
+    self
+      .calendar
+      .entries
+      .iter()
+      .filter(move |entry| entry.covers(day))
+  }
+
+  /// Returns today, the first of the browsed month and the first day of its six-week grid.
+  fn calendar_month(&self) -> Option<(i32, DateTime, i32)> {
+    let now = DateTime::now_local().ok()?;
+    let month = now.year() * 12 + now.month() - 1 + self.calendar_offset;
+    let (year, month) = (month.div_euclid(12), month.rem_euclid(12) + 1);
+    let first = DateTime::from_local(year, month, 1, 12, 0, 0.0).ok()?;
+    // Weeks start on Sunday, while glib numbers Monday through Sunday from 1.
+    let start = crate::calendar::local_day(&first)? - first.day_of_week() % 7;
+    Some((crate::calendar::local_day(&now)?, first, start))
+  }
+
+  /// Requests the browsed grid's events when `always` is set or they were not fetched yet.
+  fn sync_calendar(&self, always: bool) -> Option<Action> {
+    let (_, _, start) = self.calendar_month()?;
+    let (from, to) = self.calendar.range;
+    (always || start < from || start + crate::calendar::GRID_DAYS > to)
+      .then_some(Action::Calendar(start))
   }
 
   pub fn scroll(&mut self, amount: f64, x: i32, y: i32) {
@@ -901,7 +939,7 @@ impl Model {
     }
     if matches!(
       self.panel,
-      Panel::History | Panel::Tray | Panel::Music | Panel::Audio
+      Panel::History | Panel::Tray | Panel::Music | Panel::Audio | Panel::Time
     ) {
       if self.wide_music()
         && self.music_tab == MusicTab::Lyrics
@@ -1157,7 +1195,7 @@ impl Model {
       Panel::History if self.clearable() => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
       Panel::History => HISTORY_TOP + 7 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
       Panel::Tray => PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
-      Panel::Time => CALENDAR_Y + 6 * CALENDAR_ROW + 10,
+      Panel::Time => AGENDA_Y + self.count().clamp(1, AGENDA_ROWS) as i32 * AGENDA_ROW + 6,
     }
   }
 
@@ -1309,7 +1347,9 @@ impl Model {
   }
 
   fn visible_list_rows(&self) -> usize {
-    if self.panel == Panel::Music {
+    if self.panel == Panel::Time {
+      AGENDA_ROWS
+    } else if self.panel == Panel::Music {
       match self.music_tab {
         MusicTab::Playlists => PLAYLIST_ROWS,
         MusicTab::Queue => QUEUE_ROWS,
@@ -1564,11 +1604,9 @@ impl Model {
           Panel::Tray
         });
       } else if (CLOCK_X..CLOCK_X + CLOCK_WIDTH).contains(&x) {
-        self.select(if self.panel == Panel::Time {
-          Panel::None
-        } else {
-          Panel::Time
-        });
+        let open = self.panel != Panel::Time;
+        self.select(if open { Panel::Time } else { Panel::None });
+        return if open { self.sync_calendar(true) } else { None };
       } else if (AUDIO_X..AUDIO_X + UTILITY_WIDTH).contains(&x) {
         let open = self.panel != Panel::Audio;
         self.select(if open { Panel::Audio } else { Panel::None });
@@ -1872,14 +1910,37 @@ impl Model {
         }
       }
       Panel::Time => {
-        if !right && (CALENDAR_NAV_Y..CALENDAR_NAV_Y + CALENDAR_NAV_SIZE).contains(&y) {
-          if (CALENDAR_PREVIOUS_X..CALENDAR_PREVIOUS_X + CALENDAR_NAV_SIZE).contains(&x) {
-            self.calendar_offset -= 1;
-          } else if (CALENDAR_NEXT_X..CALENDAR_NEXT_X + CALENDAR_NAV_SIZE).contains(&x) {
-            self.calendar_offset += 1;
-          }
+        if right {
+          return None;
         }
-        None
+        let (_, first, start) = self.calendar_month()?;
+        let shift = if (CALENDAR_NAV_Y..CALENDAR_NAV_Y + CALENDAR_NAV_SIZE).contains(&y) {
+          if (CALENDAR_PREVIOUS_X..CALENDAR_PREVIOUS_X + CALENDAR_NAV_SIZE).contains(&x) {
+            -1
+          } else if (CALENDAR_NEXT_X..CALENDAR_NEXT_X + CALENDAR_NAV_SIZE).contains(&x) {
+            1
+          } else {
+            return None;
+          }
+        } else if (CALENDAR_X..CALENDAR_X + 7 * CALENDAR_CELL).contains(&x)
+          && (CALENDAR_Y..CALENDAR_Y + 6 * CALENDAR_ROW).contains(&y)
+        {
+          let day = start + (y - CALENDAR_Y) / CALENDAR_ROW * 7 + (x - CALENDAR_X) / CALENDAR_CELL;
+          self.selected_day = Some(day);
+          self.offset = 0;
+          // Days from the adjacent months also browse to their month.
+          if day < crate::calendar::local_day(&first)? {
+            -1
+          } else if crate::calendar::date(day)?.month() != first.month() {
+            1
+          } else {
+            return None;
+          }
+        } else {
+          return None;
+        };
+        self.calendar_offset += shift;
+        self.sync_calendar(false)
       }
       Panel::Tray => {
         let row = y - PANEL_Y - 34;
@@ -1904,15 +1965,20 @@ impl Model {
 }
 
 const SLIDER_X: i32 = PANEL_X + 135;
-const CALENDAR_NAV_Y: i32 = PANEL_Y + 38;
+const CALENDAR_NAV_Y: i32 = PANEL_Y + 10;
 const CALENDAR_NAV_SIZE: i32 = 28;
 const CALENDAR_NEXT_X: i32 = PANEL_X + PANEL_WIDTH - 12 - CALENDAR_NAV_SIZE;
 const CALENDAR_PREVIOUS_X: i32 = CALENDAR_NEXT_X - CALENDAR_NAV_SIZE - 4;
 const CALENDAR_CELL: i32 = 48;
 const CALENDAR_X: i32 = PANEL_X + (PANEL_WIDTH - 7 * CALENDAR_CELL) / 2;
-const CALENDAR_WEEKDAYS_Y: i32 = PANEL_Y + 76;
-const CALENDAR_Y: i32 = PANEL_Y + 96;
-const CALENDAR_ROW: i32 = 30;
+const CALENDAR_WEEKDAYS_Y: i32 = PANEL_Y + 48;
+const CALENDAR_Y: i32 = PANEL_Y + 66;
+const CALENDAR_ROW: i32 = 34;
+const CALENDAR_DAY: i32 = 26;
+const CALENDAR_DIVIDER_Y: i32 = CALENDAR_Y + 6 * CALENDAR_ROW + 6;
+const AGENDA_Y: i32 = CALENDAR_DIVIDER_Y + 9;
+const AGENDA_ROW: i32 = 38;
+const AGENDA_ROWS: usize = 4;
 const MONITOR_X: i32 = PANEL_X + PANEL_WIDTH - 40;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PopupTarget {
@@ -3954,15 +4020,6 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
   Ok(())
 }
 
-fn days_in_month(year: i32, month: i32) -> i32 {
-  match month {
-    2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-    2 => 28,
-    4 | 6 | 9 | 11 => 30,
-    _ => 31,
-  }
-}
-
 fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo::Result<()> {
   if inside(
     model.bar_pointer,
@@ -3998,29 +4055,13 @@ fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo
 }
 
 fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
-  let Ok(now) = DateTime::now_local() else {
+  let Some((today, first, start)) = model.calendar_month() else {
     return Ok(());
   };
   let left = PANEL_X + 12;
-  if let Ok(date) = now.format("%A, %B %-d") {
-    color(cr, 0xcdd6f4, 1.0);
-    label(
-      cr,
-      &date,
-      (left, PANEL_Y + 10, PANEL_WIDTH - 24),
-      14,
-      Weight::Semibold,
-      Alignment::Left,
-    );
-  }
-  let month = now.year() * 12 + now.month() - 1 + model.calendar_offset;
-  let (year, month) = (month.div_euclid(12), month.rem_euclid(12) + 1);
-  let Ok(first) = DateTime::from_local(year, month, 1, 12, 0, 0.0) else {
-    return Ok(());
-  };
   if let Ok(title) = first.format("%B %Y") {
-    let height = text_layout(cr, &title, 13, Weight::Semibold).pixel_size().1;
-    color(cr, 0xa6adc8, 1.0);
+    let height = text_layout(cr, &title, 14, Weight::Semibold).pixel_size().1;
+    color(cr, 0xcdd6f4, 1.0);
     label(
       cr,
       &title,
@@ -4029,7 +4070,7 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
         CALENDAR_NAV_Y + (CALENDAR_NAV_SIZE - height) / 2,
         CALENDAR_PREVIOUS_X - left,
       ),
-      13,
+      14,
       Weight::Semibold,
       Alignment::Left,
     );
@@ -4054,37 +4095,35 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       Alignment::Center,
     );
   }
-  // Weeks start on Sunday, while glib numbers Monday through Sunday from 1.
-  let lead = first.day_of_week() % 7;
-  let previous = if month == 1 {
-    days_in_month(year - 1, 12)
-  } else {
-    days_in_month(year, month - 1)
-  };
-  let days = days_in_month(year, month);
-  let today = (model.calendar_offset == 0).then(|| now.day_of_month());
-  for cell in 0..42 {
-    let day = cell - lead + 1;
-    let (number, current) = if day < 1 {
-      (previous + day, false)
-    } else if day > days {
-      (day - days, false)
-    } else {
-      (day, true)
+  let selected = model.calendar_day();
+  for cell in 0..crate::calendar::GRID_DAYS {
+    let day = start + cell;
+    let Some(date) = crate::calendar::date(day) else {
+      continue;
     };
+    let current = date.month() == first.month();
     let x = CALENDAR_X + cell % 7 * CALENDAR_CELL;
     let y = CALENDAR_Y + cell / 7 * CALENDAR_ROW;
-    let weight = if current && today == Some(day) {
-      round(
-        cr,
-        x + (CALENDAR_CELL - 26) / 2,
-        y + (CALENDAR_ROW - 26) / 2,
-        26,
-        26,
-        13.0,
-      );
+    let circle_x = x + (CALENDAR_CELL - CALENDAR_DAY) / 2;
+    let circle_y = y + 2;
+    let radius = f64::from(CALENDAR_DAY / 2);
+    if day == today {
+      round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
       color(cr, 0xcba6f7, 1.0);
       cr.fill()?;
+    } else if day == selected {
+      round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
+      color(cr, 0xcba6f7, 0.18);
+      cr.fill_preserve()?;
+      color(cr, 0xcba6f7, 0.9);
+      cr.set_line_width(1.5);
+      cr.stroke()?;
+    } else if inside(model.bar_pointer, x, y, CALENDAR_CELL, CALENDAR_ROW) {
+      round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
+      color(cr, 0xcba6f7, 0.12);
+      cr.fill()?;
+    }
+    let weight = if day == today {
       color(cr, 0x1e1e2e, 1.0);
       Weight::Bold
     } else if current {
@@ -4094,15 +4133,87 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       color(cr, 0xa6adc8, 0.45);
       Weight::Normal
     };
-    let text = number.to_string();
+    let text = date.day_of_month().to_string();
     let height = text_layout(cr, &text, 12, weight).pixel_size().1;
     label(
       cr,
       &text,
-      (x, y + (CALENDAR_ROW - height) / 2, CALENDAR_CELL),
+      (x, circle_y + (CALENDAR_DAY - height) / 2, CALENDAR_CELL),
       12,
       weight,
       Alignment::Center,
+    );
+    let mut colors = Vec::with_capacity(3);
+    for entry in model.day_events(day) {
+      if !colors.contains(&entry.color) {
+        colors.push(entry.color);
+        if colors.len() == 3 {
+          break;
+        }
+      }
+    }
+    let center = f64::from(x) + f64::from(CALENDAR_CELL) / 2.0;
+    for (index, &dot) in colors.iter().enumerate() {
+      let offset = (index as f64 - (colors.len() - 1) as f64 / 2.0) * 6.0;
+      cr.arc(
+        center + offset,
+        f64::from(circle_y + CALENDAR_DAY) + 3.5,
+        1.75,
+        0.0,
+        std::f64::consts::TAU,
+      );
+      color(cr, dot, if current { 1.0 } else { 0.45 });
+      cr.fill()?;
+    }
+  }
+  color(cr, 0xa6adc8, 0.15);
+  cr.rectangle(
+    f64::from(left),
+    f64::from(CALENDAR_DIVIDER_Y),
+    f64::from(PANEL_WIDTH - 24),
+    1.0,
+  );
+  cr.fill()?;
+  if model.count() == 0 {
+    let text = "No events";
+    let height = text_layout(cr, text, 13, Weight::Normal).pixel_size().1;
+    color(cr, 0xa6adc8, 0.75);
+    label(
+      cr,
+      text,
+      (left, AGENDA_Y + (AGENDA_ROW - height) / 2, PANEL_WIDTH - 24),
+      13,
+      Weight::Normal,
+      Alignment::Center,
+    );
+  }
+  for (row, entry) in model
+    .day_events(selected)
+    .skip(model.list_offset())
+    .take(AGENDA_ROWS)
+    .enumerate()
+  {
+    let y = AGENDA_Y + row as i32 * AGENDA_ROW;
+    round(cr, left, y + 6, 3, AGENDA_ROW - 12, 1.5);
+    color(cr, entry.color, 1.0);
+    cr.fill()?;
+    color(cr, 0xcdd6f4, 1.0);
+    label(
+      cr,
+      &entry.title,
+      (left + 12, y + 4, PANEL_WIDTH - 36),
+      13,
+      Weight::Normal,
+      Alignment::Left,
+    );
+    color(cr, 0xa6adc8, 1.0);
+    label(
+      cr,
+      &entry.time(selected),
+      (left + 12, y + 21, PANEL_WIDTH - 36),
+      11,
+      Weight::Normal,
+      Alignment::Left,
     );
   }
   Ok(())

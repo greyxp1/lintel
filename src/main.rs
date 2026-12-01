@@ -1,4 +1,5 @@
 mod audio;
+mod calendar;
 mod github;
 mod inbox;
 mod mail;
@@ -160,6 +161,7 @@ fn run() -> Result<()> {
   let refresh: Rc<dyn Fn()> = Rc::new(move || target.draw(true));
   let services = Services::connect(model.clone(), refresh.clone())?;
   github::watch(services.clone());
+  let calendar = calendar::watch(model.clone(), refresh.clone());
   if let Some(email) = mail {
     mail::watch(services.clone(), email, mail_password_file);
   }
@@ -813,6 +815,7 @@ fn run() -> Result<()> {
           }
           Action::Tray(address, method) => services.tray_action(&address, method),
           Action::Picker(command) => pickers.run(command),
+          Action::Calendar(start) => calendar.fetch(start),
         }
       }
       display_events.draw(false);

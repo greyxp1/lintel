@@ -4,6 +4,7 @@
   curl,
   gh,
   glib,
+  glib-networking,
   lib,
   librsvg,
   libxkbcommon,
@@ -34,7 +35,7 @@ in
     nativeBuildInputs = [makeWrapper pkg-config];
     buildInputs = [cairo glib librsvg pango libxkbcommon];
     postFixup = ''
-      wrapProgram "$out/bin/lintel" --prefix PATH : "${lib.makeBinPath [curl gh library player pipewire pulseaudio wireplumber wl-clipboard wtype xdg-utils]}"
+      wrapProgram "$out/bin/lintel" --prefix GIO_EXTRA_MODULES : "${glib-networking}/lib/gio/modules" --prefix PATH : "${lib.makeBinPath [curl gh library player pipewire pulseaudio wireplumber wl-clipboard wtype xdg-utils]}"
       ln -s lintel "$out/bin/lintel-pinentry"
     '';
     meta.mainProgram = "lintel";
