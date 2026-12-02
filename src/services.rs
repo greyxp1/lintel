@@ -10,6 +10,7 @@ use gio::glib::{self, Variant};
 use gio::prelude::AppInfoExt;
 use gio::{Cancellable, DBusCallFlags, DBusConnection, DBusNodeInfo, DBusSignalFlags};
 
+use crate::Result;
 use crate::media::Art;
 use crate::picker::Mode;
 use crate::ui::{Address, Countdown, Model, Notice, NoticeSection, TrayItem, app_icon, image};
@@ -203,8 +204,6 @@ const TRAY_XML: &str = r#"
   <signal name="StatusNotifierHostUnregistered"/>
 </interface></node>
 "#;
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Services {
   bus: DBusConnection,

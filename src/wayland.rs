@@ -24,10 +24,10 @@ use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buff
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+use crate::Result;
 use crate::picker;
 use crate::ui::{self, Action, HEIGHT, Layer, Model, POPUP_HEIGHT, POPUP_WIDTH, WIDTH};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CARET_PERIOD: Duration = Duration::from_millis(500);
 
 struct Buffer {

@@ -97,7 +97,9 @@ fn run() -> Result<()> {
   if args.peek().is_some_and(|arg| arg == "pinentry") {
     let command = args.nth(1);
     return match command.as_deref() {
-      Some("enroll" | "clear") if args.next().is_some() => Err("pinentry takes one subcommand".into()),
+      Some("enroll" | "clear") if args.next().is_some() => {
+        Err("pinentry takes one subcommand".into())
+      }
       Some("enroll") => pinentry::enroll(),
       Some("clear") => pinentry::clear(),
       None => pinentry::run(),
@@ -353,8 +355,8 @@ fn run() -> Result<()> {
             let redraw = redraw.clone();
             let socket = socket.clone();
             let id = playlist.id.clone();
-            background(
-              move || media::add_song(&id, &song.id).map_err(|error| error.to_string()),
+            media_request(
+              move || media::add_song(&id, &song.id),
               move |result| {
                 let mut state = model.borrow_mut();
                 state.adding_song = false;
@@ -392,17 +394,15 @@ fn run() -> Result<()> {
             let socket = socket.clone();
             let model = model.clone();
             let redraw = redraw.clone();
-            background(
-              move || media::play_result(&socket, song).map_err(|error| error.to_string()),
+            media_request(
+              move || media::play_result(&socket, song),
               move |result| {
                 let mut state = model.borrow_mut();
                 state.playlist_busy = false;
                 match result {
                   Ok(()) => {
-                    state.selected_playlist = None;
-                    media::save_playlist(None);
-                    state.playlist_epoch = state.playlist_epoch.wrapping_add(1);
-                    state.playlist_syncing = false;
+                    state.set_playlist(None);
+                    state.invalidate_playlist_sync();
                   }
                   Err(error) => state.playlist_error = Some(error),
                 }
@@ -415,11 +415,8 @@ fn run() -> Result<()> {
             let socket = socket.clone();
             let model = model.clone();
             let redraw = redraw.clone();
-            background(
-              move || {
-                media::move_queue(&socket, expected.as_ref().clone(), from, to)
-                  .map_err(|error| error.to_string())
-              },
+            media_request(
+              move || media::move_queue(&socket, expected.as_ref().clone(), from, to),
               move |result| {
                 if let Err(error) = result {
                   let mut state = model.borrow_mut();
@@ -552,15 +549,14 @@ fn run() -> Result<()> {
             let model = model.clone();
             let redraw = redraw.clone();
             let pinned = pinned.clone();
-            background(
+            media_request(
               move || {
                 if let Some(progress) = progress {
                   media::sign_in(|| {
                     let _ = progress.try_send(());
                   })
-                  .map_err(|error| error.to_string())
                 } else {
-                  media::playlists().map_err(|error| error.to_string())
+                  media::playlists()
                 }
               },
               move |result| {
@@ -576,14 +572,9 @@ fn run() -> Result<()> {
                     state.set_library(&pinned, lists);
                     state.library_loaded = Some(std::time::Instant::now());
                   }
-                  Ok(media::Library::Disconnected) => {
+                  Ok(status) => {
                     state.signed_in = false;
-                    state.reconnect = false;
-                    state.library_loaded = None;
-                  }
-                  Ok(media::Library::Expired) => {
-                    state.signed_in = false;
-                    state.reconnect = true;
+                    state.reconnect = matches!(status, media::Library::Expired);
                     state.library_loaded = None;
                   }
                   Err(error) if sign_in || !state.signed_in => state.playlist_error = Some(error),
@@ -609,39 +600,34 @@ fn run() -> Result<()> {
             let redraw = redraw.clone();
             let pinned = pinned.clone();
             let player_running = socket.exists();
-            background(
-              move || media::session_command("logout").map_err(|error| error.to_string()),
-              move |result| {
-                let mut state = model.borrow_mut();
-                state.playlist_busy = false;
-                state.playlist_error = result.err();
-                if state.playlist_error.is_none() {
-                  state.signed_in = false;
-                  state.reconnect = false;
-                  state.library_loaded = None;
-                  state.selected_playlist = None;
-                  media::save_playlist(None);
-                  state.playlist_bookmarks.clear();
-                  state.playlists = pinned;
-                  state.small_covers.clear();
-                  state.large_cover = None;
-                  state.starting_song = None;
-                  state.search_query.clear();
-                  state.search_cursor = 0;
-                  state.search_edited();
-                  state.lyrics_id.clear();
-                  state.lyrics = Default::default();
-                  state.lyrics_status = None;
-                  state.playlist_epoch = state.playlist_epoch.wrapping_add(1);
-                  state.playlist_syncing = false;
-                  if player_running {
-                    media::control("pause", false);
-                  }
+            media_request(media::logout, move |result| {
+              let mut state = model.borrow_mut();
+              state.playlist_busy = false;
+              state.playlist_error = result.err();
+              if state.playlist_error.is_none() {
+                state.signed_in = false;
+                state.reconnect = false;
+                state.library_loaded = None;
+                state.set_playlist(None);
+                state.playlist_bookmarks.clear();
+                state.playlists = pinned;
+                state.small_covers.clear();
+                state.large_cover = None;
+                state.starting_song = None;
+                state.search_query.clear();
+                state.search_cursor = 0;
+                state.search_edited();
+                state.lyrics_id.clear();
+                state.lyrics = Default::default();
+                state.lyrics_status = None;
+                state.invalidate_playlist_sync();
+                if player_running {
+                  media::control("pause", false);
                 }
-                drop(state);
-                redraw();
-              },
-            );
+              }
+              drop(state);
+              redraw();
+            });
           }
           Action::Play(playlist) => {
             watch_player();
@@ -656,9 +642,7 @@ fn run() -> Result<()> {
             }
             state.remember_playlist();
             let bookmark = state.playlist_bookmarks.get(&playlist.id).cloned();
-            state.playlist_epoch = state.playlist_epoch.wrapping_add(1);
-            state.playlist_syncing = false;
-            let epoch = state.playlist_epoch;
+            let epoch = state.invalidate_playlist_sync();
             state.playlist_busy = true;
             state.loading_playlist = Some(playlist.id.clone());
             state.playlist_error = None;
@@ -668,10 +652,8 @@ fn run() -> Result<()> {
             let socket = socket.clone();
             let model = model.clone();
             let redraw = redraw.clone();
-            background(
-              move || {
-                media::prepare_playlist(playlist, bookmark).map_err(|error| error.to_string())
-              },
+            media_request(
+              move || media::prepare_playlist(playlist, bookmark),
               move |prepared| {
                 let finish = {
                   let model = model.clone();
@@ -698,8 +680,7 @@ fn run() -> Result<()> {
                         {
                           state.starting_song = None;
                         }
-                        state.selected_playlist = Some(playlist);
-                        media::save_playlist(state.selected_playlist.as_ref());
+                        state.set_playlist(Some(playlist));
                       }
                       Err(error) => {
                         state.starting_song = None;
@@ -731,10 +712,7 @@ fn run() -> Result<()> {
                   .map(|(song, position)| (song.clone(), position));
                 redraw();
                 fetch_art(&model, &redraw);
-                background(
-                  move || prepared.play(&socket).map_err(|error| error.to_string()),
-                  finish,
-                );
+                media_request(move || prepared.play(&socket), finish);
               },
             );
           }
@@ -752,9 +730,7 @@ fn run() -> Result<()> {
             }
             let song = removal.song;
             let queue = state.track.queue.clone();
-            state.playlist_epoch = state.playlist_epoch.wrapping_add(1);
-            let epoch = state.playlist_epoch;
-            state.playlist_syncing = false;
+            let epoch = state.invalidate_playlist_sync();
             state.playlist_busy = true;
             state.playlist_error = None;
             drop(state);
@@ -763,11 +739,8 @@ fn run() -> Result<()> {
             let player = socket.clone();
             let model = model.clone();
             let redraw = redraw.clone();
-            background(
-              move || {
-                media::remove_song(&player, previous, queue, &song)
-                  .map_err(|error| error.to_string())
-              },
+            media_request(
+              move || media::remove_song(&player, previous, queue, &song),
               move |result| {
                 let mut state = model.borrow_mut();
                 if state.playlist_epoch != epoch {
@@ -776,8 +749,7 @@ fn run() -> Result<()> {
                 state.playlist_busy = false;
                 match result {
                   Ok(playlist) => {
-                    state.selected_playlist = Some(playlist);
-                    media::save_playlist(state.selected_playlist.as_ref());
+                    state.set_playlist(Some(playlist));
                   }
                   Err(error) => state.playlist_error = Some(error),
                 }
@@ -866,7 +838,7 @@ async fn watch_tracks(
       || !std::sync::Arc::ptr_eq(&state.track.queue_songs, &next.queue_songs);
     let track_changed = state.track.id != next.id;
     let lyric_metadata_loaded = !state.track.has_lyric_metadata() && next.has_lyric_metadata();
-    if !restore_attempted && next.has_track && !next.queue.is_empty() {
+    if !restore_attempted && next.has_track() && !next.queue.is_empty() {
       restore_attempted = true;
       if state.playlist_epoch == 0 {
         let queue = next.queue.clone();
@@ -880,10 +852,10 @@ async fn watch_tracks(
           move |playlist| {
             let Some(playlist) = playlist else { return };
             let mut state = model.borrow_mut();
-            if state.playlist_epoch == 0 && state.track.has_track && state.track.queue == expected {
+            if state.playlist_epoch == 0 && state.track.has_track() && state.track.queue == expected
+            {
               let delay = if playlist.partial { 1 } else { 15 };
-              media::save_playlist(Some(&playlist));
-              state.selected_playlist = Some(playlist);
+              state.set_playlist(Some(playlist));
               drop(state);
               refresh();
               watch_playlist(model, refresh, socket, 0, delay);
@@ -925,12 +897,9 @@ async fn watch_tracks(
         song.artist.clone(),
         song.seconds,
       );
-      background(
-        move || {
-          let _ = media::lyrics(&id, &title, &artist, f64::from(duration));
-        },
-        |_| {},
-      );
+      thread::spawn(move || {
+        let _ = media::lyrics(&id, &title, &artist, f64::from(duration));
+      });
     }
     drop(state);
     if lyrics {
@@ -1185,6 +1154,13 @@ pub(crate) fn background<T: Send + 'static>(
   });
 }
 
+fn media_request<T: Send + 'static>(
+  work: impl FnOnce() -> Result<T> + Send + 'static,
+  done: impl FnOnce(std::result::Result<T, String>) + 'static,
+) {
+  background(move || work().map_err(|error| error.to_string()), done);
+}
+
 struct Display {
   desktop: RefCell<Desktop>,
   main_loop: MainLoop,
@@ -1319,8 +1295,8 @@ fn fetch_lyrics(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
       state.track.duration,
     )
   };
-  background(
-    move || media::lyrics(&request, &title, &artist, duration).map_err(|error| error.to_string()),
+  media_request(
+    move || media::lyrics(&request, &title, &artist, duration),
     move |result| {
       let mut state = model.borrow_mut();
       if state.lyrics_id != song || state.lyrics_metadata != with_metadata {
@@ -1363,9 +1339,8 @@ fn search_music(query: String, model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()
   refresh();
   let model = model.clone();
   let refresh = refresh.clone();
-  let request = query.clone();
-  background(
-    move || media::search(&request).map_err(|error| error.to_string()),
+  media_request(
+    move || media::search(&query),
     move |result| {
       let mut state = model.borrow_mut();
       if state.search_revision != revision || !state.signed_in {
@@ -1482,7 +1457,7 @@ fn watch_playlist(
 
 fn refresh_active(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, socket: &Path) {
   let mut state = model.borrow_mut();
-  if !state.signed_in || state.playlist_busy || state.playlist_syncing || !state.track.has_track {
+  if !state.signed_in || state.playlist_busy || state.playlist_syncing || !state.track.has_track() {
     return;
   }
   let Some(playlist) = state.selected_playlist.clone() else {
@@ -1498,8 +1473,8 @@ fn refresh_active(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, socket: &P
   let socket = socket.to_owned();
   let model = model.clone();
   let refresh = refresh.clone();
-  background(
-    move || media::refresh_playlist(&socket, playlist, queue).map_err(|error| error.to_string()),
+  media_request(
+    move || media::refresh_playlist(&socket, playlist, queue),
     move |result| {
       let mut state = model.borrow_mut();
       if state.playlist_epoch != epoch {
@@ -1513,8 +1488,7 @@ fn refresh_active(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, socket: &P
             || old.partial != playlist.partial
         });
         if changed {
-          state.selected_playlist = Some(playlist);
-          media::save_playlist(state.selected_playlist.as_ref());
+          state.set_playlist(Some(playlist));
           drop(state);
           refresh();
         }

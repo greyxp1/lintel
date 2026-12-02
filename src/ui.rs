@@ -1637,6 +1637,17 @@ impl Model {
       && (SIGN_IN_Y..SIGN_IN_Y + SIGN_IN_BUTTON_HEIGHT).contains(&y)
   }
 
+  pub fn set_playlist(&mut self, playlist: Option<Playlist>) {
+    crate::media::save_playlist(playlist.as_ref());
+    self.selected_playlist = playlist;
+  }
+
+  pub fn invalidate_playlist_sync(&mut self) -> u64 {
+    self.playlist_syncing = false;
+    self.playlist_epoch = self.playlist_epoch.wrapping_add(1);
+    self.playlist_epoch
+  }
+
   pub fn remember_playlist(&mut self) {
     if let Some(active) = &self.selected_playlist
       && active.songs.contains(&self.track.id)
@@ -1724,7 +1735,7 @@ impl Model {
   }
 
   pub fn toggle_from_lyrics(&self) -> Option<Action> {
-    (self.lyrics_view() && self.track.has_track && self.confirmation.is_none()).then_some(
+    (self.lyrics_view() && self.track.has_track() && self.confirmation.is_none()).then_some(
       Action::Media {
         command: "toggle",
         rewind: self.track.at_end,
@@ -1996,7 +2007,7 @@ impl Model {
       let controls = x - TRANSPORT_X;
       if (TRANSPORT_Y..TRANSPORT_Y + 29).contains(&relative_y)
         && (0..3 * BUTTON_WIDTH).contains(&controls)
-        && self.track.has_track
+        && self.track.has_track()
       {
         let index = (controls / BUTTON_WIDTH) as usize;
         return Some(Action::Media {
@@ -2747,7 +2758,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   let track = &model.track;
   for index in 0..3 {
     let x = TRANSPORT_X + index * BUTTON_WIDTH;
-    if track.has_track
+    if track.has_track()
       && inside(
         model.bar_pointer,
         x,
@@ -2761,7 +2772,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
       cr.fill()?;
     }
   }
-  color(cr, 0xcdd6f4, if track.has_track { 1.0 } else { 0.4 });
+  color(cr, 0xcdd6f4, if track.has_track() { 1.0 } else { 0.4 });
   for index in 0..3 {
     let x = f64::from(TRANSPORT_X + BUTTON_WIDTH / 2 + index * BUTTON_WIDTH);
     if index == 1 && track.playing {

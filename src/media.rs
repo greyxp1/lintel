@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
@@ -12,7 +12,7 @@ use image::{ImageReader, Limits};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_schema_derive::SchemaSerialize;
 
-type MediaResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use crate::Result as MediaResult;
 
 #[derive(Default, Clone, PartialEq)]
 pub struct Track {
@@ -27,12 +27,15 @@ pub struct Track {
   pub artist: String,
   pub art: String,
   pub playing: bool,
-  pub has_track: bool,
   pub at_end: bool,
   pub player_pid: u32,
 }
 
 impl Track {
+  pub fn has_track(&self) -> bool {
+    !self.id.is_empty()
+  }
+
   pub fn has_lyric_metadata(&self) -> bool {
     !self.title.is_empty() && !self.artist.is_empty() && self.duration > 0.0
   }
@@ -97,8 +100,8 @@ struct Frame {
   event: Option<Event>,
   #[serde(rename = "ID")]
   id: u32,
-  #[serde(deserialize_with = "present")]
-  ahead: Option<Lists>,
+  #[serde(rename = "Ahead", deserialize_with = "present")]
+  _ahead: Option<SongPart>,
   #[serde(deserialize_with = "present")]
   reply: Option<Reply>,
 }
@@ -242,7 +245,6 @@ fn subscribe(socket: &Path, updates: &async_channel::Sender<Track>) -> MediaResu
       progressing_since,
       playing: playback.playing,
       player_pid,
-      has_track: !playback.current.is_empty(),
       // The catalog duration is rounded until the player opens the stream.
       at_end: !playback.playing
         && playback.duration > 0.0
@@ -454,7 +456,7 @@ struct Reference {
   song_id: String,
 }
 
-#[derive(Serialize, SchemaSerialize)]
+#[derive(Default, Serialize, SchemaSerialize)]
 #[serde(rename_all = "PascalCase")]
 struct QueueSelection {
   #[serde(rename = "IDs")]
@@ -475,7 +477,8 @@ struct Outgoing {
   ahead: Option<SongPart>,
 }
 
-#[derive(Serialize, SchemaSerialize)]
+#[derive(Default, Deserialize, Serialize, SchemaSerialize)]
+#[serde(default)]
 struct SongPart {
   #[serde(rename = "Songs")]
   songs: Vec<Song>,
@@ -494,12 +497,6 @@ struct Reply {
 struct PlayerError {
   #[serde(rename = "Code")]
   code: u16,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "PascalCase")]
-struct Lists {
-  songs: Vec<Song>,
 }
 
 #[derive(Default, Deserialize)]
@@ -524,7 +521,7 @@ struct Status {
 
 fn catalog_call<T>(
   socket: &Path,
-  f: impl FnOnce(&mut dyn FnMut(Call, Vec<Song>) -> MediaResult<(Reply, Lists)>) -> MediaResult<T>,
+  f: impl FnOnce(&mut dyn FnMut(Call, Vec<Song>) -> MediaResult<Reply>) -> MediaResult<T>,
 ) -> MediaResult<T> {
   let stream = UnixStream::connect(socket)?;
   stream.set_read_timeout(Some(Duration::from_secs(20)))?;
@@ -551,13 +548,9 @@ fn catalog_call<T>(
       call: Some(call),
       ahead: None,
     })?;
-    let mut parts = Lists::default();
     while let Some(frame) = input.deserialize::<Frame>()? {
       if frame.id != id {
         continue;
-      }
-      if let Some(mut ahead) = frame.ahead {
-        parts.songs.append(&mut ahead.songs);
       }
       if let Some(mut reply) = frame.reply {
         if let Some(error) = reply.err.take() {
@@ -571,11 +564,17 @@ fn catalog_call<T>(
             .into(),
           );
         }
-        return Ok((reply, parts));
+        return Ok(reply);
       }
     }
     Err("player disconnected".into())
   })
+}
+
+impl Call {
+  fn send(self, socket: &Path, songs: Vec<Song>) -> MediaResult<()> {
+    catalog_call(socket, |call| call(self, songs)).map(|_| ())
+  }
 }
 
 fn library_request<T: serde::de::DeserializeOwned>(args: &[&str]) -> MediaResult<T> {
@@ -624,16 +623,21 @@ pub fn playlists() -> MediaResult<Library> {
   }
 }
 
-pub fn session_command(command: &str) -> MediaResult<()> {
-  let output = Command::new("lintel-ytmusic").arg(command).output()?;
-  if !output.status.success() {
-    return Err(
+fn library_stdout(output: Output) -> MediaResult<Vec<u8>> {
+  if output.status.success() {
+    Ok(output.stdout)
+  } else {
+    Err(
       String::from_utf8_lossy(&output.stderr)
         .trim()
         .to_owned()
         .into(),
-    );
+    )
   }
+}
+
+pub fn logout() -> MediaResult<()> {
+  library_stdout(Command::new("lintel-ytmusic").arg("logout").output()?)?;
   Ok(())
 }
 
@@ -649,19 +653,11 @@ pub fn sign_in(window_closed: impl FnOnce()) -> MediaResult<Library> {
   if matches!(read, Ok(1)) && first[0] == b'\n' {
     window_closed();
   }
-  let mut output = child.wait_with_output()?;
-  if !output.status.success() {
-    return Err(
-      String::from_utf8_lossy(&output.stderr)
-        .trim()
-        .to_owned()
-        .into(),
-    );
-  }
+  let mut stdout = library_stdout(child.wait_with_output()?)?;
   if read? == 1 && first[0] != b'\n' {
-    output.stdout.insert(0, first[0]);
+    stdout.insert(0, first[0]);
   }
-  Ok(Library::Connected(serde_json::from_slice(&output.stdout)?))
+  Ok(Library::Connected(serde_json::from_slice(&stdout)?))
 }
 
 fn load_playlist(
@@ -701,7 +697,7 @@ impl PreparedPlaylist {
     }
     catalog_call(socket, |call| {
       if !self.selection.ordered {
-        let (reply, _) = call(
+        let reply = call(
           Call {
             method: STATUS,
             ..Call::default()
@@ -734,6 +730,16 @@ impl PreparedPlaylist {
       Ok(self.playlist)
     })
   }
+}
+
+fn shuffle(ids: &mut [String]) -> MediaResult<()> {
+  for i in (1..ids.len()).rev() {
+    ids.swap(
+      i,
+      gio::glib::random_int_range(0, i32::try_from(i + 1)?) as usize,
+    );
+  }
+  Ok(())
 }
 
 pub fn prepare_playlist(
@@ -772,22 +778,12 @@ pub fn prepare_playlist(
         .filter(|id| remaining.remove(id))
         .cloned()
         .collect();
-      for i in (1..added.len()).rev() {
-        added.swap(
-          i,
-          gio::glib::random_int_range(0, i32::try_from(i + 1)?) as usize,
-        );
-      }
+      shuffle(&mut added)?;
       restored.extend(added);
       ids = restored;
       i32::try_from(index)?
     } else {
-      for i in (1..ids.len()).rev() {
-        ids.swap(
-          i,
-          gio::glib::random_int_range(0, i32::try_from(i + 1)?) as usize,
-        );
-      }
+      shuffle(&mut ids)?;
       0
     }
   } else {
@@ -832,23 +828,16 @@ fn sync_playlist_queue(
   {
     return Ok(());
   }
-  catalog_call(socket, |call| {
-    call(
-      Call {
-        method: SYNC_PLAYLIST_QUEUE,
-        ids: Some(QueueSelection {
-          ids: playlist.songs.clone(),
-          expected: queue.to_vec(),
-          start: 0,
-          ordered: false,
-          position: 0.0,
-        }),
-        ..Call::default()
-      },
-      songs,
-    )?;
-    Ok(())
-  })
+  Call {
+    method: SYNC_PLAYLIST_QUEUE,
+    ids: Some(QueueSelection {
+      ids: playlist.songs.clone(),
+      expected: queue.to_vec(),
+      ..Default::default()
+    }),
+    ..Call::default()
+  }
+  .send(socket, songs)
 }
 
 pub fn remove_song(
@@ -860,15 +849,8 @@ pub fn remove_song(
   let output = Command::new("lintel-ytmusic")
     .args(["remove", previous.id.as_str(), song])
     .output()?;
-  if !output.status.success() {
-    return Err(
-      String::from_utf8_lossy(&output.stderr)
-        .trim()
-        .to_owned()
-        .into(),
-    );
-  }
-  let (playlist, songs) = serde_json::from_slice::<PlaylistReply>(&output.stdout)?.into_playlist();
+  let stdout = library_stdout(output)?;
+  let (playlist, songs) = serde_json::from_slice::<PlaylistReply>(&stdout)?.into_playlist();
   // The remote edit has already succeeded even if the local queue changed.
   if let Err(error) = sync_playlist_queue(socket, &previous, &playlist, &queue, songs) {
     eprintln!("Playlist queue: {error}");
@@ -930,48 +912,34 @@ pub fn play_result(socket: &Path, song: Song) -> MediaResult<()> {
   if !socket.exists() && !run_control(&["daemon", "start"]) {
     return Err("Could not start the music player".into());
   }
-  catalog_call(socket, |call| {
-    call(
-      Call {
-        method: PLAY_ALL,
-        ids: Some(QueueSelection {
-          ids: vec![song.id.clone()],
-          expected: Vec::new(),
-          start: 0,
-          ordered: false,
-          position: 0.0,
-        }),
-        ..Call::default()
-      },
-      vec![song],
-    )?;
-    Ok(())
-  })
+  Call {
+    method: PLAY_ALL,
+    ids: Some(QueueSelection {
+      ids: vec![song.id.clone()],
+      ..Default::default()
+    }),
+    ..Call::default()
+  }
+  .send(socket, vec![song])
 }
 
 pub fn move_queue(socket: &Path, expected: Vec<String>, from: usize, to: usize) -> MediaResult<()> {
-  catalog_call(socket, |call| {
-    call(
-      Call {
-        method: MOVE,
-        move_args: Some(MoveArgs {
-          from: i32::try_from(from)?,
-          to: i32::try_from(to)?,
-          expected,
-        }),
-        ..Call::default()
-      },
-      Vec::new(),
-    )?;
-    Ok(())
-  })
+  Call {
+    method: MOVE,
+    move_args: Some(MoveArgs {
+      from: i32::try_from(from)?,
+      to: i32::try_from(to)?,
+      expected,
+    }),
+    ..Call::default()
+  }
+  .send(socket, Vec::new())
 }
 
 pub fn artwork_accent(art: &Art) -> Option<u32> {
   let mut sums = [0_u64; 3];
   let mut weight_sum = 0_u64;
-  for px in art.data.chunks_exact(4).step_by(11) {
-    let [blue, green, red, alpha] = [px[0], px[1], px[2], px[3]];
+  for &[blue, green, red, alpha] in art.data.as_chunks::<4>().0.iter().step_by(11) {
     let peak = red.max(green).max(blue);
     let chroma = peak - red.min(green).min(blue);
     if alpha < 220 || chroma < 24 || peak < 64 {
@@ -1040,7 +1008,7 @@ pub fn thumbnail_art(image: image::DynamicImage, width: u32, height: u32) -> Art
   let pixels = image.thumbnail(width, height).into_rgba8();
   let (width, height) = (pixels.width() as i32, pixels.height() as i32);
   let mut data = pixels.into_raw();
-  for px in data.chunks_exact_mut(4) {
+  for px in data.as_chunks_mut::<4>().0 {
     let alpha = u16::from(px[3]);
     px.swap(0, 2);
     for channel in &mut px[..3] {
