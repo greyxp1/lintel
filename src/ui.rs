@@ -5,10 +5,17 @@ use std::time::{Duration, Instant};
 
 use cairo::{Context, Format, ImageSurface, Operator};
 use gio::glib::DateTime;
+use pango::Alignment::{Center, Left, Right};
+use pango::Weight::{Bold, Medium, Normal, Semibold};
 use pango::{Alignment, EllipsizeMode, FontDescription, SCALE, Weight};
 
 use crate::audio::{Device, MusicChannel, Stream, StreamId, Volume};
 use crate::media::{Art, Bookmark, LyricLine, Lyrics, Playlist, QueueSong, Song, Track};
+
+pub(crate) const TEXT: u32 = 0xcdd6f4;
+pub(crate) const DIM: u32 = 0xa6adc8;
+pub(crate) const ACCENT: u32 = 0xcba6f7;
+pub(crate) const ERROR: u32 = 0xf38ba8;
 
 const HEADER_WIDTH: i32 = 408;
 pub const WIDTH: i32 = 644;
@@ -316,10 +323,6 @@ fn lyric_rows(lines: &[LyricLine]) -> Vec<LyricRow> {
   rows
 }
 
-fn lyric_row_count(lines: &[LyricLine]) -> usize {
-  lyric_rows(lines).len()
-}
-
 struct PlaylistTarget {
   song: Song,
   results_offset: usize,
@@ -455,12 +458,12 @@ struct Hover {
 }
 
 const HOVER_DURATION: Duration = Duration::from_millis(100);
-const BUTTONS: [(i32, i32); 5] = [
-  (HISTORY_X, UTILITY_WIDTH),
-  (TRAY_X, UTILITY_WIDTH),
-  (CLOCK_X, CLOCK_WIDTH),
-  (AUDIO_X, UTILITY_WIDTH),
-  (MUSIC_X, UTILITY_WIDTH),
+const BUTTONS: [(Panel, i32, i32); 5] = [
+  (Panel::History, HISTORY_X, UTILITY_WIDTH),
+  (Panel::Tray, TRAY_X, UTILITY_WIDTH),
+  (Panel::Time, CLOCK_X, CLOCK_WIDTH),
+  (Panel::Audio, AUDIO_X, UTILITY_WIDTH),
+  (Panel::Music, MUSIC_X, UTILITY_WIDTH),
 ];
 
 impl Hover {
@@ -614,7 +617,7 @@ impl Model {
     if pointer.is_none() {
       self.row_scroll.set(None);
     }
-    for ((left, width), hover) in BUTTONS.into_iter().zip(&mut self.hover) {
+    for ((_, left, width), hover) in BUTTONS.into_iter().zip(&mut self.hover) {
       let active = pointer.is_some_and(|(x, y)| {
         y >= 0.0 && y < f64::from(HEIGHT) && (f64::from(left)..f64::from(left + width)).contains(&x)
       });
@@ -712,7 +715,9 @@ impl Model {
       }
     };
     if let Some((row, start, end)) = rows.iter().enumerate().find_map(|(row, item)| match *item {
-      LyricRow::Break { start, end } if elapsed >= start && elapsed < end => Some((row, start, end)),
+      LyricRow::Break { start, end } if elapsed >= start && elapsed < end => {
+        Some((row, start, end))
+      }
       _ => None,
     }) {
       let span = (end - start).max(f64::EPSILON);
@@ -883,6 +888,10 @@ impl Model {
     Some(target.song)
   }
 
+  fn hovering(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+    inside(self.bar_pointer, x, y, w, h)
+  }
+
   pub fn bar_hovered(&self) -> bool {
     self.bar_pointer.is_some()
   }
@@ -898,7 +907,7 @@ impl Model {
           .queue
           .len()
           .saturating_sub(self.track.queue_index + 1),
-        MusicTab::Lyrics => lyric_row_count(&self.lyrics.lines),
+        MusicTab::Lyrics => lyric_rows(&self.lyrics.lines).len(),
         MusicTab::Search if self.playlist_target.is_some() => self.playlist_targets().count(),
         MusicTab::Search => self.search_results.len(),
       },
@@ -1191,7 +1200,7 @@ impl Model {
       {
         let anchor = marker.row.saturating_sub(1);
         if (amount < 0.0 && marker.row == 0)
-          || (amount > 0.0 && anchor + 1 >= lyric_row_count(&self.lyrics.lines))
+          || (amount > 0.0 && anchor + 1 >= lyric_rows(&self.lyrics.lines).len())
         {
           return;
         }
@@ -1320,9 +1329,11 @@ impl Model {
 
   fn popup_at_pointer(&self) -> Option<(usize, PopupTarget)> {
     let (x, y) = self.popup_pointer?;
+    self.popup_target(x.floor() as i32, y.floor() as i32)
+  }
+
+  fn popup_target(&self, x: i32, y: i32) -> Option<(usize, PopupTarget)> {
     let stride = POPUP_HEIGHT + POPUP_GAP;
-    let x = x.floor() as i32;
-    let y = y.floor() as i32;
     let row = usize::try_from(y.div_euclid(stride)).ok()?;
     let y = y.rem_euclid(stride);
     if row >= POPUP_LIMIT || y >= POPUP_HEIGHT {
@@ -1331,14 +1342,10 @@ impl Model {
     let notice = self.popups().nth(row)?;
     let target = if popup_close_hit(x, y) {
       PopupTarget::Close
-    } else if let Some(index) = notice
-      .popup_actions()
-      .enumerate()
-      .find_map(|(index, _)| {
-        let (left, top, width, height) = popup_action_rect(index);
-        inside(Some((x.into(), y.into())), left, top, width, height).then_some(index)
-      })
-    {
+    } else if let Some(index) = notice.popup_actions().enumerate().find_map(|(index, _)| {
+      let (left, top, width, height) = popup_action_rect(index);
+      inside(Some((x.into(), y.into())), left, top, width, height).then_some(index)
+    }) {
       PopupTarget::Action(index)
     } else {
       PopupTarget::Card
@@ -1535,7 +1542,7 @@ impl Model {
   }
 
   fn music_accent(&self) -> u32 {
-    self.cover_color().unwrap_or(0xcba6f7)
+    self.cover_color().unwrap_or(ACCENT)
   }
 
   fn bar_background(&self) -> u32 {
@@ -1627,13 +1634,16 @@ impl Model {
         .is_some_and(|list| list.songs.contains(&self.track.id))
   }
 
-  fn sign_in_hit(&self, x: i32, y: i32) -> bool {
-    let width = if self.reconnect {
+  fn sign_in_width(&self) -> i32 {
+    if self.reconnect {
       RECONNECT_WIDTH
     } else {
       SIGN_IN_WIDTH
-    };
-    (SIGN_IN_X..SIGN_IN_X + width).contains(&x)
+    }
+  }
+
+  fn sign_in_hit(&self, x: i32, y: i32) -> bool {
+    (SIGN_IN_X..SIGN_IN_X + self.sign_in_width()).contains(&x)
       && (SIGN_IN_Y..SIGN_IN_Y + SIGN_IN_BUTTON_HEIGHT).contains(&y)
   }
 
@@ -1832,57 +1842,42 @@ impl Model {
 
   pub fn hit(&mut self, layer: Layer, x: i32, y: i32, right: bool) -> Option<Action> {
     if layer == Layer::Popup {
-      let stride = POPUP_HEIGHT + POPUP_GAP;
-      let row = y.div_euclid(stride);
-      let y = y.rem_euclid(stride);
-      if row < 0 || y >= POPUP_HEIGHT {
-        return None;
-      }
-      let notice = self.popups().nth(row as usize)?;
-      if popup_close_hit(x, y) || right {
-        return Some(Action::Close(notice.id));
-      }
-      for (index, (key, _)) in notice.popup_actions().enumerate() {
-        let (left, top, width, height) = popup_action_rect(index);
-        if inside(Some((x.into(), y.into())), left, top, width, height) {
-          return Some(Action::Invoke(notice.id, key.clone()));
+      let (row, target) = self.popup_target(x, y)?;
+      let notice = self.popups().nth(row)?;
+      return match target {
+        _ if right => Some(Action::Close(notice.id)),
+        PopupTarget::Close => Some(Action::Close(notice.id)),
+        PopupTarget::Action(index) => {
+          let (key, _) = notice.popup_actions().nth(index)?;
+          Some(Action::Invoke(notice.id, key.clone()))
         }
-      }
-      return notice.activate().or(Some(Action::Close(notice.id)));
+        PopupTarget::Card => notice.activate().or(Some(Action::Close(notice.id))),
+      };
     }
     if y >= self.panel_bottom() {
       return None;
     }
     if y < HEIGHT {
-      if (HISTORY_X..TRAY_X).contains(&x) {
-        if right {
-          return Some(Action::ToggleDoNotDisturb);
-        }
-        self.select(if self.panel == Panel::History {
-          Panel::None
-        } else {
-          Panel::History
-        });
-      } else if (TRAY_X..TRAY_X + UTILITY_WIDTH).contains(&x) {
-        self.select(if self.panel == Panel::Tray {
-          Panel::None
-        } else {
-          Panel::Tray
-        });
-      } else if (CLOCK_X..CLOCK_X + CLOCK_WIDTH).contains(&x) {
-        let open = self.panel != Panel::Time;
-        self.select(if open { Panel::Time } else { Panel::None });
-        return if open { self.sync_calendar(true) } else { None };
-      } else if (AUDIO_X..AUDIO_X + UTILITY_WIDTH).contains(&x) {
-        let open = self.panel != Panel::Audio;
-        self.select(if open { Panel::Audio } else { Panel::None });
-        return open.then_some(Action::OpenAudio);
-      } else if !right && (MUSIC_X..MUSIC_X + UTILITY_WIDTH).contains(&x) {
-        let open = self.panel != Panel::Music;
-        self.select(if open { Panel::Music } else { Panel::None });
-        return open.then_some(Action::OpenMusic);
+      let (panel, _, _) = BUTTONS
+        .into_iter()
+        .find(|&(_, left, width)| (left..left + width).contains(&x))?;
+      if right && panel == Panel::History {
+        return Some(Action::ToggleDoNotDisturb);
       }
-      return None;
+      if right && panel == Panel::Music {
+        return None;
+      }
+      if self.panel == panel {
+        self.select(Panel::None);
+        return None;
+      }
+      self.select(panel);
+      return match panel {
+        Panel::Audio => Some(Action::OpenAudio),
+        Panel::Music => Some(Action::OpenMusic),
+        Panel::Time => self.sync_calendar(true),
+        _ => None,
+      };
     }
     if self.panel == Panel::Audio {
       let pointer = Some((f64::from(x), f64::from(y)));
@@ -2433,12 +2428,10 @@ fn seek_position(x: i32, duration: f64) -> f64 {
 }
 
 fn sign_out_button(cr: &Context, x: i32, y: i32, height: i32) -> cairo::Result<()> {
-  round(cr, x, y, SIGN_OUT_WIDTH, height, 7.0);
-  color(cr, 0xcdd6f4, 0.09);
-  cr.fill()?;
+  fill_round(cr, (x, y, SIGN_OUT_WIDTH, height), 7.0, TEXT, 0.09)?;
   let x = f64::from(x) + f64::from(SIGN_OUT_WIDTH) / 2.0;
   let y = f64::from(y) + f64::from(height) / 2.0;
-  color(cr, 0xcdd6f4, 1.0);
+  color(cr, TEXT, 1.0);
   sign_out_symbol(cr, x, y)
 }
 
@@ -2480,28 +2473,19 @@ pub fn app_icon(name: &str) -> Option<ImageSurface> {
 fn draw_volume(cr: &Context, y: i32, slider: Slider, volume: Option<&Volume>) -> cairo::Result<()> {
   let x = slider.start();
   let width = SLIDER_END - x;
-  round(cr, x, y, width, 8, 4.0);
-  color(cr, 0x45475a, 1.0);
-  cr.fill()?;
+  fill_round(cr, (x, y, width, 8), 4.0, 0x45475a, 1.0)?;
   if let Some(volume) = volume {
     let length = width * i32::from(volume.percent.min(100)) / 100;
-    color(cr, if volume.muted { 0x6c7086 } else { 0xcba6f7 }, 1.0);
+    color(cr, if volume.muted { 0x6c7086 } else { ACCENT }, 1.0);
     cr.rectangle(f64::from(x), f64::from(y + 2), f64::from(length), 4.0);
     cr.fill()?;
-    color(cr, 0xcdd6f4, 1.0);
+    color(cr, TEXT, 1.0);
     let value = if volume.muted {
       "Muted".into()
     } else {
       format!("{}%", volume.percent)
     };
-    label(
-      cr,
-      &value,
-      (SLIDER_END + 3, y - 3, 37),
-      11,
-      Weight::Normal,
-      Alignment::Right,
-    );
+    label(cr, &value, (SLIDER_END + 3, y - 3, 37), 11, Normal, Right);
   }
   Ok(())
 }
@@ -2535,6 +2519,18 @@ pub(crate) fn round(cr: &Context, x: i32, y: i32, w: i32, h: i32, radius: f64) {
   cr.arc(x + radius, y + h - radius, radius, half_pi, 2.0 * half_pi);
   cr.arc(x + radius, y + radius, radius, 2.0 * half_pi, 3.0 * half_pi);
   cr.close_path();
+}
+
+pub(crate) fn fill_round(
+  cr: &Context,
+  (x, y, w, h): (i32, i32, i32, i32),
+  radius: f64,
+  rgb: u32,
+  alpha: f64,
+) -> cairo::Result<()> {
+  round(cr, x, y, w, h, radius);
+  color(cr, rgb, alpha);
+  cr.fill()
 }
 
 pub(crate) fn text_layout(cr: &Context, text: &str, size: i32, weight: Weight) -> pango::Layout {
@@ -2657,8 +2653,8 @@ pub(crate) fn picture(
   } else {
     color(cr, 0x313244, 1.0);
     cr.paint()?;
-    color(cr, 0xa6adc8, 1.0);
-    let layout = text_layout(cr, symbol, 15, Weight::Normal);
+    color(cr, DIM, 1.0);
+    let layout = text_layout(cr, symbol, 15, Normal);
     let (ink, _) = layout.pixel_extents();
     cr.move_to(
       f64::from(x - ink.x()) + f64::from(size - ink.width()) / 2.0,
@@ -2677,14 +2673,18 @@ fn inside(pointer: Option<(f64, f64)>, x: i32, y: i32, w: i32, h: i32) -> bool {
 
 fn dismissal(cr: &Context, x: i32, y: i32, hovered: bool) -> cairo::Result<()> {
   if hovered {
-    round(cr, x, y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE, 6.0);
-    color(cr, 0xf38ba8, 0.20);
-    cr.fill()?;
+    fill_round(
+      cr,
+      (x, y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE),
+      6.0,
+      ERROR,
+      0.20,
+    )?;
   }
   if hovered {
-    color(cr, 0xf38ba8, 1.0);
+    color(cr, ERROR, 1.0);
   } else {
-    color(cr, 0xa6adc8, 0.75);
+    color(cr, DIM, 0.75);
   }
   let x = f64::from(x + POPUP_CLOSE_SIZE / 2);
   let y = f64::from(y + POPUP_CLOSE_SIZE / 2);
@@ -2722,22 +2722,22 @@ fn paint_timeline(cr: &Context, model: &Model) -> cairo::Result<()> {
   } else {
     (model.playback_position(), model.track.duration)
   };
-  color(cr, 0xa6adc8, 1.0);
+  color(cr, DIM, 1.0);
   label(
     cr,
     &clock_text(position),
     (x, y - 18, width),
     11,
-    Weight::Normal,
-    Alignment::Left,
+    Normal,
+    Left,
   );
   label(
     cr,
     &clock_text(duration),
     (x, y - 18, width),
     11,
-    Weight::Normal,
-    Alignment::Right,
+    Normal,
+    Right,
   );
   color(cr, 0x45475a, 1.0);
   round(cr, x, y, width, 4, 2.0);
@@ -2745,7 +2745,7 @@ fn paint_timeline(cr: &Context, model: &Model) -> cairo::Result<()> {
   if duration > 0.0 {
     let filled = (f64::from(width) * (position / duration).clamp(0.0, 1.0)).round() as i32;
     if filled > 0 {
-      let hovered = inside(model.bar_pointer, x, y - 4, width, 12);
+      let hovered = model.hovering(x, y - 4, width, 12);
       color(cr, model.music_accent(), if hovered { 1.0 } else { 0.85 });
       round(cr, x, y, filled, 4, 2.0_f64.min(f64::from(filled) / 2.0));
       cr.fill()?;
@@ -2759,20 +2759,23 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   for index in 0..3 {
     let x = TRANSPORT_X + index * BUTTON_WIDTH;
     if track.has_track()
-      && inside(
-        model.bar_pointer,
+      && model.hovering(
         x,
         PANEL_Y + TRANSPORT_Y + model.player_shift(),
         BUTTON_WIDTH,
         29,
       )
     {
-      round(cr, x + 2, 6, BUTTON_WIDTH - 4, 28, 6.0);
-      color(cr, model.music_accent(), 0.20);
-      cr.fill()?;
+      fill_round(
+        cr,
+        (x + 2, 6, BUTTON_WIDTH - 4, 28),
+        6.0,
+        model.music_accent(),
+        0.20,
+      )?;
     }
   }
-  color(cr, 0xcdd6f4, if track.has_track() { 1.0 } else { 0.4 });
+  color(cr, TEXT, if track.has_track() { 1.0 } else { 0.4 });
   for index in 0..3 {
     let x = f64::from(TRANSPORT_X + BUTTON_WIDTH / 2 + index * BUTTON_WIDTH);
     if index == 1 && track.playing {
@@ -2791,23 +2794,20 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.fill()?;
   }
   if model.can_remove_song()
-    && inside(
-      model.bar_pointer,
+    && model.hovering(
       PLAYER_REMOVE_X,
       PANEL_Y + TRANSPORT_Y + model.player_shift(),
       TAB_WIDTH,
       27,
     )
   {
-    round(cr, PLAYER_REMOVE_X, 5, TAB_WIDTH, 27, 6.0);
-    color(cr, 0xf38ba8, 0.20);
-    cr.fill()?;
+    fill_round(cr, (PLAYER_REMOVE_X, 5, TAB_WIDTH, 27), 6.0, ERROR, 0.20)?;
   }
   let trash = f64::from(PLAYER_REMOVE_X + TAB_WIDTH / 2);
   color(
     cr,
     if model.can_remove_song() {
-      0xf38ba8
+      ERROR
     } else {
       0x7f849c
     },
@@ -2825,19 +2825,22 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   cr.stroke()?;
 
   if !model.playlist_busy
-    && inside(
-      model.bar_pointer,
+    && model.hovering(
       PLAYER_SIGN_OUT_X,
       PANEL_Y + TRANSPORT_Y + model.player_shift(),
       TAB_WIDTH,
       27,
     )
   {
-    round(cr, PLAYER_SIGN_OUT_X, 5, TAB_WIDTH, 27, 6.0);
-    color(cr, model.music_accent(), 0.16);
-    cr.fill()?;
+    fill_round(
+      cr,
+      (PLAYER_SIGN_OUT_X, 5, TAB_WIDTH, 27),
+      6.0,
+      model.music_accent(),
+      0.16,
+    )?;
   }
-  color(cr, 0xa6adc8, if model.playlist_busy { 0.5 } else { 1.0 });
+  color(cr, DIM, if model.playlist_busy { 0.5 } else { 1.0 });
   sign_out_symbol(cr, f64::from(PLAYER_SIGN_OUT_X + TAB_WIDTH / 2), 20.0)?;
 
   Ok(())
@@ -2879,7 +2882,7 @@ fn marquee(
       size,
       weight,
       width: -1,
-      align: Alignment::Left,
+      align: Left,
       scale: cr.matrix().xx().to_bits(),
       lines: 1,
     };
@@ -2923,7 +2926,7 @@ fn marquee(
     pangocairo::functions::show_layout(cr, &layout);
   }
   cr.pop_group_to_source()?;
-  cr.mask(&edge_mask(
+  cr.mask(edge_mask(
     f64::from(x),
     f64::from(x + width),
     offset > 0.1,
@@ -2943,13 +2946,7 @@ fn row_title(
   row_height: i32,
   weight: Weight,
 ) -> cairo::Result<()> {
-  let hovered = inside(
-    model.bar_pointer,
-    MUSIC_LEFT - 4,
-    row_top,
-    PLAYER_X - MUSIC_LEFT,
-    row_height,
-  );
+  let hovered = model.hovering(MUSIC_LEFT - 4, row_top, PLAYER_X - MUSIC_LEFT, row_height);
   let started = hovered.then(|| {
     let key = model.list_offset() + ((row_top - LIST_Y).max(0) as usize);
     let start = model
@@ -2995,7 +2992,7 @@ fn player_title(cr: &Context, model: &Model) -> cairo::Result<()> {
   cr.clip();
   let start = model.title_scroll.get().unwrap_or_else(Instant::now);
   model.title_scroll.set(Some(start));
-  color(cr, 0xcdd6f4, 1.0);
+  color(cr, TEXT, 1.0);
   model.title_animating.set(marquee(
     cr,
     if title.is_empty() {
@@ -3005,7 +3002,7 @@ fn player_title(cr: &Context, model: &Model) -> cairo::Result<()> {
     },
     (x, y, width),
     15,
-    Weight::Semibold,
+    Semibold,
     !model.lyrics_view(),
     Some(start),
   )?);
@@ -3023,16 +3020,14 @@ pub(crate) fn search_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
 }
 
 fn paint_search_field(cr: &Context, model: &Model, left: i32, width: i32) -> cairo::Result<()> {
-  round(cr, left - 3, LIST_Y, width + 3, 30, 6.0);
-  color(cr, 0x313244, 1.0);
-  cr.fill()?;
-  color(cr, 0xcdd6f4, 1.0);
+  fill_round(cr, (left - 3, LIST_Y, width + 3, 30), 6.0, 0x313244, 1.0)?;
+  color(cr, TEXT, 1.0);
   let query = if model.search_query.is_empty() {
     "Search songs"
   } else {
     &model.search_query
   };
-  let layout = text_layout(cr, query, 12, Weight::Normal);
+  let layout = text_layout(cr, query, 12, Normal);
   let x = f64::from(left + 3);
   let y = f64::from(LIST_Y + 6);
   let field_width = f64::from(width - 33);
@@ -3045,26 +3040,27 @@ fn paint_search_field(cr: &Context, model: &Model, left: i32, width: i32) -> cai
   color(
     cr,
     if model.search_query.is_empty() {
-      0xa6adc8
+      DIM
     } else {
-      0xcdd6f4
+      TEXT
     },
     1.0,
   );
   cr.move_to(x - scroll, y);
   pangocairo::functions::show_layout(cr, &layout);
   if model.search_cursor_visible {
-    color(cr, 0xcba6f7, 1.0);
+    color(cr, ACCENT, 1.0);
     cr.rectangle(x + caret_x - scroll, y + 1.0, 1.0, 15.0);
     cr.fill()?;
   }
   cr.restore()?;
-  color(cr, 0xcdd6f4, 1.0);
+  color(cr, TEXT, 1.0);
   search_symbol(cr, PLAYER_X - 20, LIST_Y + 15)?;
   Ok(())
 }
 
-fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<()> {
+fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
+  let left = MUSIC_LEFT;
   let width = PLAYER_X - left - 8;
   for (index, name) in ["Playlists", "Queue", "Lyrics", "Search"]
     .into_iter()
@@ -3072,57 +3068,45 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
   {
     let x = TAB_START + index as i32 * MUSIC_TAB_WIDTH;
     let selected = model.music_tab == MUSIC_TABS[index];
-    let hovered = inside(
-      model.bar_pointer,
-      x,
-      TAB_Y,
-      MUSIC_TAB_WIDTH,
-      MUSIC_TAB_HEIGHT,
-    );
+    let hovered = model.hovering(x, TAB_Y, MUSIC_TAB_WIDTH, MUSIC_TAB_HEIGHT);
     if selected || hovered {
-      round(cr, x + 1, TAB_Y, MUSIC_TAB_WIDTH - 3, MUSIC_TAB_HEIGHT, 7.0);
-      color(cr, model.music_accent(), if hovered { 0.25 } else { 0.16 });
-      cr.fill()?;
+      fill_round(
+        cr,
+        (x + 1, TAB_Y, MUSIC_TAB_WIDTH - 3, MUSIC_TAB_HEIGHT),
+        7.0,
+        model.music_accent(),
+        if hovered { 0.25 } else { 0.16 },
+      )?;
     }
-    color(
-      cr,
-      if selected {
-        model.music_accent()
-      } else {
-        0xcdd6f4
-      },
-      1.0,
-    );
+    color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
     label(
       cr,
       name,
       (x + 4, TAB_Y + 7, MUSIC_TAB_WIDTH - 8),
       13,
-      Weight::Semibold,
-      Alignment::Center,
+      Semibold,
+      Center,
     );
   }
 
   if model.lyrics_view() {
     if model.lyrics_scrolled && model.lyric_marker().is_some() {
-      let hovered = inside(
-        model.bar_pointer,
-        FOLLOW_X,
-        TAB_Y,
-        FOLLOW_WIDTH,
-        MUSIC_TAB_HEIGHT,
-      );
-      round(cr, FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT, 7.0);
-      color(cr, model.music_accent(), if hovered { 0.24 } else { 0.13 });
-      cr.fill()?;
+      let hovered = model.hovering(FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT);
+      fill_round(
+        cr,
+        (FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT),
+        7.0,
+        model.music_accent(),
+        if hovered { 0.24 } else { 0.13 },
+      )?;
       color(cr, model.music_accent(), 1.0);
       label(
         cr,
         "Follow",
         (FOLLOW_X, TAB_Y + 7, FOLLOW_WIDTH),
         13,
-        Weight::Semibold,
-        Alignment::Center,
+        Semibold,
+        Center,
       );
     }
     return paint_lyrics(cr, model);
@@ -3152,17 +3136,31 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
   if fade {
     cr.push_group();
   }
+  let search_highlight = |row, y| -> cairo::Result<()> {
+    if model.search_row == Some(model.list_offset() + row)
+      || model.hovering(left - 4, y, width + 4, RESULTS_ROW - 2)
+    {
+      fill_round(
+        cr,
+        (left - 4, y, width + 4, RESULTS_ROW - 2),
+        6.0,
+        model.music_accent(),
+        0.17,
+      )?;
+    }
+    Ok(())
+  };
   match model.music_tab {
     MusicTab::Playlists => {
       if model.playlists.is_empty() && !model.playlist_busy {
-        color(cr, 0xa6adc8, 1.0);
+        color(cr, DIM, 1.0);
         label(
           cr,
           "No saved playlists",
           (left, LIST_Y + 7, width),
           12,
-          Weight::Normal,
-          Alignment::Left,
+          Normal,
+          Left,
         );
       }
       for (row, list) in model.visible_playlists().enumerate() {
@@ -3176,23 +3174,19 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           },
           |loading| loading == &list.id,
         );
-        let hovered = inside(model.bar_pointer, left - 4, y, width + 4, PLAYLIST_ROW - 3);
+        let hovered = model.hovering(left - 4, y, width + 4, PLAYLIST_ROW - 3);
         if selected || hovered {
-          round(cr, left - 4, y, width + 4, PLAYLIST_ROW - 3, 7.0);
-          color(cr, model.music_accent(), if hovered { 0.23 } else { 0.16 });
-          cr.fill()?;
+          fill_round(
+            cr,
+            (left - 4, y, width + 4, PLAYLIST_ROW - 3),
+            7.0,
+            model.music_accent(),
+            if hovered { 0.23 } else { 0.16 },
+          )?;
         }
         let cover = model.small_covers.get(&list.art).and_then(Option::as_ref);
         picture(cr, cover, left, y + 3, 30, "♪")?;
-        color(
-          cr,
-          if selected {
-            model.music_accent()
-          } else {
-            0xcdd6f4
-          },
-          1.0,
-        );
+        color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
         row_title(
           cr,
           model,
@@ -3200,20 +3194,20 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           (left + 36, y + 9, width - 36),
           y,
           PLAYLIST_ROW,
-          Weight::Normal,
+          Normal,
         )?;
       }
     }
     MusicTab::Queue => {
       if model.count() == 0 {
-        color(cr, 0xa6adc8, 1.0);
+        color(cr, DIM, 1.0);
         label(
           cr,
           "Queue empty",
           (left, LIST_Y + 7, width),
           12,
-          Weight::Normal,
-          Alignment::Left,
+          Normal,
+          Left,
         );
       }
       for (row, (index, song)) in model.visible_queue().enumerate() {
@@ -3222,14 +3216,18 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           .queue_drag
           .as_ref()
           .is_some_and(|drag| drag.from == index);
-        if dragged || inside(model.bar_pointer, left - 4, y, width + 4, QUEUE_ROW - 2) {
-          round(cr, left - 4, y, width + 4, QUEUE_ROW - 2, 6.0);
-          color(cr, model.music_accent(), if dragged { 0.29 } else { 0.17 });
-          cr.fill()?;
+        if dragged || model.hovering(left - 4, y, width + 4, QUEUE_ROW - 2) {
+          fill_round(
+            cr,
+            (left - 4, y, width + 4, QUEUE_ROW - 2),
+            6.0,
+            model.music_accent(),
+            if dragged { 0.29 } else { 0.17 },
+          )?;
         }
         let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
         picture(cr, cover, left, y + 2, 26, "♪")?;
-        color(cr, 0xcdd6f4, 1.0);
+        color(cr, TEXT, 1.0);
         row_title(
           cr,
           model,
@@ -3237,33 +3235,37 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           (left + 32, y + 7, width - 32),
           y,
           QUEUE_ROW,
-          Weight::Normal,
+          Normal,
         )?;
       }
     }
     MusicTab::Lyrics => unreachable!(),
     MusicTab::Search if let Some(target) = &model.playlist_target => {
-      let hovered = inside(model.bar_pointer, left - 4, LIST_Y, width + 4, 32);
-      round(cr, left - 4, LIST_Y, width + 4, 32, 7.0);
-      color(cr, model.music_accent(), if hovered { 0.23 } else { 0.14 });
-      cr.fill()?;
-      color(cr, 0xcdd6f4, 1.0);
+      let hovered = model.hovering(left - 4, LIST_Y, width + 4, 32);
+      fill_round(
+        cr,
+        (left - 4, LIST_Y, width + 4, 32),
+        7.0,
+        model.music_accent(),
+        if hovered { 0.23 } else { 0.14 },
+      )?;
+      color(cr, TEXT, 1.0);
       label(
         cr,
         "‹   Add to playlist",
         (left + 4, LIST_Y + 1, width - 12),
         13,
-        Weight::Semibold,
-        Alignment::Left,
+        Semibold,
+        Left,
       );
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         &target.song.title,
         (left + 20, LIST_Y + 17, width - 27),
         11,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
       for (row, list) in model
         .playlist_targets()
@@ -3272,13 +3274,7 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
         .enumerate()
       {
         let y = RESULTS_Y + row as i32 * RESULTS_ROW;
-        if model.search_row == Some(model.list_offset() + row)
-          || inside(model.bar_pointer, left - 4, y, width + 4, RESULTS_ROW - 2)
-        {
-          round(cr, left - 4, y, width + 4, RESULTS_ROW - 2, 6.0);
-          color(cr, model.music_accent(), 0.17);
-          cr.fill()?;
-        }
+        search_highlight(row, y)?;
         picture(
           cr,
           model.small_covers.get(&list.art).and_then(Option::as_ref),
@@ -3287,53 +3283,40 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           28,
           "♪",
         )?;
-        color(cr, 0xcdd6f4, 1.0);
+        color(cr, TEXT, 1.0);
         label(
           cr,
           &list.name,
           (left + 38, y + 7, width - 38),
           14,
-          Weight::Normal,
-          Alignment::Left,
+          Normal,
+          Left,
         );
       }
       if model.count() == 0 {
-        color(cr, 0xa6adc8, 1.0);
+        color(cr, DIM, 1.0);
         label(
           cr,
           "No saved playlists to add to",
           (left, RESULTS_Y + 7, width),
           14,
-          Weight::Normal,
-          Alignment::Left,
+          Normal,
+          Left,
         );
       }
     }
     MusicTab::Search => {
       paint_search_field(cr, model, left, width)?;
       if let Some(status) = &model.search_status {
-        color(cr, 0xa6adc8, 1.0);
-        label(
-          cr,
-          status,
-          (left, RESULTS_Y, width),
-          11,
-          Weight::Normal,
-          Alignment::Left,
-        );
+        color(cr, DIM, 1.0);
+        label(cr, status, (left, RESULTS_Y, width), 11, Normal, Left);
       }
       for (row, song) in model.visible_results().enumerate() {
         let y = RESULTS_Y + row as i32 * RESULTS_ROW;
-        if model.search_row == Some(model.list_offset() + row)
-          || inside(model.bar_pointer, left - 4, y, width + 4, RESULTS_ROW - 2)
-        {
-          round(cr, left - 4, y, width + 4, RESULTS_ROW - 2, 6.0);
-          color(cr, model.music_accent(), 0.17);
-          cr.fill()?;
-        }
+        search_highlight(row, y)?;
         let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
         picture(cr, cover, left, y + 5, 32, "♪")?;
-        color(cr, 0xcdd6f4, 1.0);
+        color(cr, TEXT, 1.0);
         row_title(
           cr,
           model,
@@ -3341,18 +3324,18 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           (left + 39, y + 4, SAVE_X - left - 46),
           y,
           RESULTS_ROW,
-          Weight::Semibold,
+          Semibold,
         )?;
-        color(cr, 0xa6adc8, 1.0);
+        color(cr, DIM, 1.0);
         label(
           cr,
           &song.artist,
           (left + 39, y + 23, SAVE_X - left - 46),
           11,
-          Weight::Normal,
-          Alignment::Left,
+          Normal,
+          Left,
         );
-        let hovered = inside(model.bar_pointer, SAVE_X, y + 6, SAVE_WIDTH, 30);
+        let hovered = model.hovering(SAVE_X, y + 6, SAVE_WIDTH, 30);
         let alpha = if model.adding_song {
           0.08
         } else if hovered {
@@ -3366,7 +3349,7 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
         color(
           cr,
           if model.adding_song {
-            0xa6adc8
+            DIM
           } else {
             model.music_accent()
           },
@@ -3377,8 +3360,8 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
           "+ Add",
           (SAVE_X, y + 12, SAVE_WIDTH),
           12,
-          Weight::Semibold,
-          Alignment::Center,
+          Semibold,
+          Center,
         );
       }
     }
@@ -3404,7 +3387,7 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
       f64::from(bottom - top),
     );
     cr.clip();
-    cr.mask(&edge_mask(
+    cr.mask(edge_mask(
       f64::from(top),
       f64::from(bottom),
       fade_top,
@@ -3416,22 +3399,23 @@ fn paint_music_library(cr: &Context, model: &Model, left: i32) -> cairo::Result<
   if !model.row_animating.get() {
     model.row_scroll.set(None);
   }
-  if model.music_tab == MusicTab::Search && model.playlist_target.is_none() {
-    if let Some(feedback) = model.add_feedback.as_deref().or_else(|| {
+  if model.music_tab == MusicTab::Search
+    && model.playlist_target.is_none()
+    && let Some(feedback) = model.add_feedback.as_deref().or_else(|| {
       model
         .search_row
         .map(|_| "↑↓ Select   Enter Play   Ctrl+Enter Add")
-    }) {
-      color(cr, model.music_accent(), 1.0);
-      label(
-        cr,
-        feedback,
-        (left, SEARCH_END + 4, width),
-        12,
-        Weight::Semibold,
-        Alignment::Left,
-      );
-    }
+    })
+  {
+    color(cr, model.music_accent(), 1.0);
+    label(
+      cr,
+      feedback,
+      (left, SEARCH_END + 4, width),
+      12,
+      Semibold,
+      Left,
+    );
   }
   Ok(())
 }
@@ -3449,9 +3433,9 @@ fn lyric_layout(cr: &Context, text: &str) -> pango::Layout {
     if cache.len() >= 24 {
       cache.clear();
     }
-    let layout = text_layout(cr, text, 29, Weight::Semibold);
+    let layout = text_layout(cr, text, 29, Semibold);
     layout.set_width(LYRICS_WIDTH * SCALE);
-    layout.set_alignment(Alignment::Center);
+    layout.set_alignment(Center);
     layout.set_wrap(pango::WrapMode::WordChar);
     cache.insert(key, layout.clone());
     layout
@@ -3510,24 +3494,24 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
         f64::from(center_y - 26),
         44.0,
       )?;
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         status,
         (LYRICS_LEFT, center_y + 8, LYRICS_WIDTH),
         19,
-        Weight::Normal,
-        Alignment::Center,
+        Normal,
+        Center,
       );
     } else {
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         status,
         (LYRICS_LEFT, center_y - 14, LYRICS_WIDTH),
         19,
-        Weight::Normal,
-        Alignment::Center,
+        Normal,
+        Center,
       );
     }
     return Ok(());
@@ -3582,8 +3566,7 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
     let top = y.floor() as i32;
     let bottom = (y + f64::from(height)).ceil() as i32;
     let hovered = current.is_some()
-      && inside(
-        model.bar_pointer,
+      && model.hovering(
         LYRICS_LEFT,
         top.max(LYRICS_TOP),
         LYRICS_WIDTH,
@@ -3602,7 +3585,7 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
           let note_x = center_x + f64::from(note - 1) * 28.0;
           if active.is_some() {
             let note_progress = (progress * 3.0 - f64::from(note)).clamp(0.0, 1.0);
-            let (r, g, b) = blend_color(0xcdd6f4, accent, note_progress);
+            let (r, g, b) = blend_color(TEXT, accent, note_progress);
             let alpha = 0.45 + 0.55 * note_progress;
             cr.set_source_rgba(r, g, b, alpha);
             paint_music_note(cr, note_x, center_y, 30.0 + 2.5 * note_progress)?;
@@ -3614,7 +3597,7 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
             } else {
               0.48
             };
-            color(cr, 0xcdd6f4, alpha);
+            color(cr, TEXT, alpha);
             paint_music_note(cr, note_x, center_y, 30.0)?;
           }
         }
@@ -3640,8 +3623,9 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
             let mut sung = pango::AttrColor::new_foreground(0xffff, 0xf9f9, 0xf8f8);
             sung.set_end_index(previous);
             attrs.insert(sung);
-            let tint =
-              |from: u16, to: u16| from + ((u32::from(to - from) * u32::from(progress)) / 16) as u16;
+            let tint = |from: u16, to: u16| {
+              from + ((u32::from(to - from) * u32::from(progress)) / 16) as u16
+            };
             let mut word = pango::AttrColor::new_foreground(
               tint(0xacac, 0xffff),
               tint(0xaaaa, 0xf9f9),
@@ -3663,12 +3647,12 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
             1.0,
           )
         } else if hovered || !follow {
-          (0xcdd6f4, 1.0)
+          (TEXT, 1.0)
         } else if current.is_some_and(|current| row_index < current) {
-          (0xcdd6f4, 0.40)
+          (TEXT, 0.40)
         } else {
           let distance = current.unwrap_or(row_index).abs_diff(row_index).min(5) as f64;
-          (0xcdd6f4, (0.62 - distance * 0.04).max(0.38))
+          (TEXT, (0.62 - distance * 0.04).max(0.38))
         };
         color(cr, ink, alpha);
         cr.move_to(f64::from(LYRICS_LEFT), y);
@@ -3683,7 +3667,7 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
     y += f64::from(height);
   }
   cr.pop_group_to_source()?;
-  cr.mask(&edge_mask(
+  cr.mask(edge_mask(
     f64::from(LYRICS_TOP),
     f64::from(LYRICS_BOTTOM),
     fade_top,
@@ -3727,11 +3711,46 @@ fn paint_audio_device(cr: &Context, x: f64, y: f64, device: Device) -> cairo::Re
   }
 }
 
+fn paint_audio_button(
+  cr: &Context,
+  model: &Model,
+  index: usize,
+  device: Device,
+  ink: u32,
+  slash: Option<f64>,
+) -> cairo::Result<()> {
+  let center = audio_slider_y(index) + 3;
+  let hovered = model.audio_hover[index].opacity();
+  fill_round(
+    cr,
+    (
+      AUDIO_BUTTON_X,
+      center - AUDIO_BUTTON_SIZE / 2,
+      AUDIO_BUTTON_SIZE,
+      AUDIO_BUTTON_SIZE,
+    ),
+    6.0,
+    ink,
+    0.16 * hovered,
+  )?;
+  color(cr, ink, 0.82 + 0.18 * hovered);
+  let (x, center) = (
+    f64::from(AUDIO_BUTTON_X + AUDIO_BUTTON_SIZE / 2),
+    f64::from(center),
+  );
+  paint_audio_device(cr, x, center, device)?;
+  if let Some(radius) = slash {
+    cr.set_line_width(1.5);
+    cr.move_to(x - radius, center + radius);
+    cr.line_to(x + radius, center - radius);
+    cr.stroke()?;
+  }
+  Ok(())
+}
+
 fn paint_music_gain(cr: &Context, model: &Model, channel: MusicChannel) -> cairo::Result<()> {
   let index = channel as usize + 2;
   let y = audio_slider_y(index);
-  let center = y + 3;
-  let x = AUDIO_BUTTON_X + AUDIO_BUTTON_SIZE / 2;
   let level = model.music_slider(channel);
   let send = channel == MusicChannel::Send;
   let muted = level.is_some_and(|(_, volume)| volume.muted) || (send && !model.mic_route);
@@ -3740,35 +3759,12 @@ fn paint_music_gain(cr: &Context, model: &Model, channel: MusicChannel) -> cairo
   } else if send && !muted {
     0xa6e3a1
   } else if !send && muted {
-    0xf38ba8
+    ERROR
   } else {
-    0xcdd6f4
+    TEXT
   };
-  let hovered = model.audio_hover[index].opacity();
-  round(
-    cr,
-    AUDIO_BUTTON_X,
-    center - AUDIO_BUTTON_SIZE / 2,
-    AUDIO_BUTTON_SIZE,
-    AUDIO_BUTTON_SIZE,
-    6.0,
-  );
-  color(cr, ink, 0.16 * hovered);
-  cr.fill()?;
-  color(cr, ink, 0.82 + 0.18 * hovered);
-  let (x, center) = (f64::from(x), f64::from(center));
-  paint_audio_device(
-    cr,
-    x,
-    center,
-    if send { Device::Input } else { Device::Output },
-  )?;
-  if muted {
-    cr.set_line_width(1.5);
-    cr.move_to(x - 7.0, center + 7.0);
-    cr.line_to(x + 7.0, center - 7.0);
-    cr.stroke()?;
-  }
+  let device = if send { Device::Input } else { Device::Output };
+  paint_audio_button(cr, model, index, device, ink, muted.then_some(7.0))?;
   if let Some((slider, volume)) = level {
     draw_volume(cr, y, slider, model.volume(slider, Some(volume)).as_ref())?;
   }
@@ -3785,47 +3781,33 @@ fn paint_music_confirmation(
     MusicConfirmation::Remove(removal) => (format!("Remove {}?", removal.title), "Remove"),
     MusicConfirmation::SignOut => ("Sign out of YouTube Music?".into(), "Sign out"),
   };
-  color(cr, 0xcdd6f4, 1.0);
-  label(
-    cr,
-    &prompt,
-    (left, top, width),
-    12,
-    Weight::Semibold,
-    Alignment::Center,
-  );
+  color(cr, TEXT, 1.0);
+  label(cr, &prompt, (left, top, width), 12, Semibold, Center);
   let half = width / 2 - 3;
   let y = top + 21;
   for (text, x, accent) in [
     ("Cancel", left, 0x45475a),
-    (confirm, left + width - half, 0xf38ba8),
+    (confirm, left + width - half, ERROR),
   ] {
-    round(cr, x, y, half, 24, 6.0);
-    color(
+    fill_round(
       cr,
+      (x, y, half, 24),
+      6.0,
       accent,
-      if inside(model.bar_pointer, x, y, half, 24) {
+      if model.hovering(x, y, half, 24) {
         0.75
       } else {
         0.40
       },
-    );
-    cr.fill()?;
-    color(cr, 0xcdd6f4, 1.0);
-    label(
-      cr,
-      text,
-      (x, y + 4, half),
-      12,
-      Weight::Semibold,
-      Alignment::Center,
-    );
+    )?;
+    color(cr, TEXT, 1.0);
+    label(cr, text, (x, y + 4, half), 12, Semibold, Center);
   }
   Ok(())
 }
 
 fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
-  color(cr, 0xcdd6f4, 1.0);
+  color(cr, TEXT, 1.0);
   let left = PANEL_X + 12;
   if model.panel == Panel::Music {
     if !model.signed_in
@@ -3839,24 +3821,20 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         "Loading library…",
         (left, PANEL_Y + 21, PANEL_WIDTH - 24),
         14,
-        Weight::Semibold,
-        Alignment::Center,
+        Semibold,
+        Center,
       );
       return Ok(());
     }
     if !model.signed_in {
-      let width = if model.reconnect {
-        RECONNECT_WIDTH
-      } else {
-        SIGN_IN_WIDTH
-      };
+      let width = model.sign_in_width();
       round(cr, SIGN_IN_X, SIGN_IN_Y, width, SIGN_IN_BUTTON_HEIGHT, 9.0);
-      color(cr, 0xcba6f7, 0.14 + 0.18 * model.sign_in_hover.opacity());
+      color(cr, ACCENT, 0.14 + 0.18 * model.sign_in_hover.opacity());
       cr.fill_preserve()?;
-      color(cr, 0xcba6f7, 0.32 + 0.45 * model.sign_in_hover.opacity());
+      color(cr, ACCENT, 0.32 + 0.45 * model.sign_in_hover.opacity());
       cr.set_line_width(1.0);
       cr.stroke()?;
-      color(cr, 0xcba6f7, 1.0);
+      color(cr, ACCENT, 1.0);
       label(
         cr,
         if matches!(model.signing_in, Some(SignInStage::Library)) {
@@ -3872,15 +3850,15 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         },
         (SIGN_IN_X, SIGN_IN_Y + 9, width),
         if model.reconnect { 13 } else { 15 },
-        Weight::Semibold,
-        Alignment::Center,
+        Semibold,
+        Center,
       );
       if let Some(status) = model
         .playlist_error
         .as_deref()
         .filter(|_| model.signing_in.is_none())
       {
-        color(cr, 0xa6adc8, 1.0);
+        color(cr, DIM, 1.0);
         label(
           cr,
           status,
@@ -3890,8 +3868,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
             PANEL_WIDTH - 24,
           ),
           13,
-          Weight::Normal,
-          Alignment::Center,
+          Normal,
+          Center,
         );
       }
       if model.reconnect {
@@ -3910,84 +3888,65 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       .map_or(model.track.artist.as_str(), |(song, _)| {
         song.artist.as_str()
       });
-    if model.lyrics_view() {
-      paint_music_library(cr, model, MUSIC_LEFT)?;
-      let y = LYRICS_FOOTER_Y;
-      picture(
-        cr,
-        model
-          .large_cover
-          .as_ref()
-          .filter(|(url, _)| url == model.cover_url())
-          .and_then(|(_, cover)| cover.as_ref()),
-        MUSIC_LEFT,
-        y + 9,
-        58,
-        "♪",
-      )?;
-      player_title(cr, model)?;
-      color(cr, 0xa6adc8, 1.0);
+    let lyrics = model.lyrics_view();
+    let (x, y, size) = if lyrics {
+      paint_music_library(cr, model)?;
+      (MUSIC_LEFT, LYRICS_FOOTER_Y + 9, 58)
+    } else {
+      (PLAYER_X + (PLAYER_WIDTH - COVER) / 2, COVER_Y, COVER)
+    };
+    let cover = model
+      .large_cover
+      .as_ref()
+      .filter(|(url, _)| url == model.cover_url())
+      .and_then(|(_, image)| image.as_ref());
+    picture(cr, cover, x, y, size, "♪")?;
+    player_title(cr, model)?;
+    color(cr, DIM, 1.0);
+    if lyrics {
       label(
         cr,
         model.music_status().unwrap_or(artist),
-        (MUSIC_LEFT + 72, y + 40, PLAYER_X - MUSIC_LEFT - 86),
+        (
+          MUSIC_LEFT + 72,
+          LYRICS_FOOTER_Y + 40,
+          PLAYER_X - MUSIC_LEFT - 86,
+        ),
         12,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
-      if let Some(pending) = &model.confirmation {
-        return paint_music_confirmation(cr, model, pending);
-      }
-      paint_timeline(cr, model)?;
-      cr.save()?;
-      cr.translate(
-        0.0,
-        f64::from(PANEL_Y + TRANSPORT_Y + model.player_shift() - 5),
-      );
-      transport(cr, model)?;
-      cr.restore()?;
-      return Ok(());
-    }
-    picture(
-      cr,
-      model
-        .large_cover
-        .as_ref()
-        .filter(|(url, _)| url == model.cover_url())
-        .and_then(|(_, cover)| cover.as_ref()),
-      PLAYER_X + (PLAYER_WIDTH - COVER) / 2,
-      COVER_Y,
-      COVER,
-      "♪",
-    )?;
-    player_title(cr, model)?;
-    color(cr, 0xa6adc8, 1.0);
-    label(
-      cr,
-      artist,
-      (PLAYER_X + 12, PLAYER_ARTIST_Y, PLAYER_WIDTH - 24),
-      12,
-      Weight::Normal,
-      Alignment::Center,
-    );
-    if let Some(status) = model.music_status() {
-      color(cr, model.music_accent(), 1.0);
+    } else {
       label(
         cr,
-        status,
-        (PLAYER_X + 8, PANEL_Y + 255, PLAYER_WIDTH - 18),
-        11,
-        Weight::Normal,
-        Alignment::Center,
+        artist,
+        (PLAYER_X + 12, PLAYER_ARTIST_Y, PLAYER_WIDTH - 24),
+        12,
+        Normal,
+        Center,
       );
+      if let Some(status) = model.music_status() {
+        color(cr, model.music_accent(), 1.0);
+        label(
+          cr,
+          status,
+          (PLAYER_X + 8, PANEL_Y + 255, PLAYER_WIDTH - 18),
+          11,
+          Normal,
+          Center,
+        );
+      }
+      paint_music_library(cr, model)?;
     }
-    paint_music_library(cr, model, MUSIC_LEFT)?;
     if let Some(pending) = &model.confirmation {
       return paint_music_confirmation(cr, model, pending);
     }
     paint_timeline(cr, model)?;
     cr.save()?;
-    cr.translate(0.0, f64::from(PANEL_Y + TRANSPORT_Y - 5));
+    cr.translate(
+      0.0,
+      f64::from(PANEL_Y + TRANSPORT_Y + model.player_shift() - 5),
+    );
     transport(cr, model)?;
     cr.restore()?;
     return Ok(());
@@ -3999,16 +3958,20 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       "Audio",
       (left, PANEL_Y + 10, PANEL_WIDTH - 24),
       14,
-      Weight::Semibold,
-      Alignment::Left,
+      Semibold,
+      Left,
     );
     let hovered = monitor_hit(model.bar_pointer);
     if hovered || model.monitoring {
-      round(cr, MONITOR_X, PANEL_Y + 5, 28, 28, 6.0);
-      color(cr, 0xcba6f7, if hovered { 0.25 } else { 0.16 });
-      cr.fill()?;
+      fill_round(
+        cr,
+        (MONITOR_X, PANEL_Y + 5, 28, 28),
+        6.0,
+        ACCENT,
+        if hovered { 0.25 } else { 0.16 },
+      )?;
     }
-    color(cr, if model.monitoring { 0xa6e3a1 } else { 0xcdd6f4 }, 1.0);
+    color(cr, if model.monitoring { 0xa6e3a1 } else { TEXT }, 1.0);
     let x = f64::from(MONITOR_X + 14);
     let y = f64::from(PANEL_Y + 19);
     cr.set_line_width(1.4);
@@ -4024,79 +3987,47 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       .enumerate()
     {
       let y = audio_slider_y(index);
-      let center = y + 3;
-      let x = f64::from(AUDIO_BUTTON_X + AUDIO_BUTTON_SIZE / 2);
-      let hovered = model.audio_hover[index].opacity();
       let muted = volume.is_some_and(|volume| volume.muted);
-      round(
-        cr,
-        AUDIO_BUTTON_X,
-        center - AUDIO_BUTTON_SIZE / 2,
-        AUDIO_BUTTON_SIZE,
-        AUDIO_BUTTON_SIZE,
-        6.0,
-      );
-      color(cr, if muted { 0xf38ba8 } else { 0xcdd6f4 }, 0.16 * hovered);
-      cr.fill()?;
-      let center = f64::from(center);
-      color(
-        cr,
-        if muted { 0xf38ba8 } else { 0xcdd6f4 },
-        0.82 + 0.18 * hovered,
-      );
-      paint_audio_device(cr, x, center, device)?;
-      if muted {
-        cr.set_line_width(1.5);
-        cr.move_to(x - 8.0, center + 8.0);
-        cr.line_to(x + 8.0, center - 8.0);
-        cr.stroke()?;
-      }
+      let ink = if muted { ERROR } else { TEXT };
+      paint_audio_button(cr, model, index, device, ink, muted.then_some(8.0))?;
       let slider = Slider::Device(device);
       draw_volume(cr, y, slider, model.volume(slider, volume).as_ref())?;
     }
     if let Some(error) = &model.audio_error {
-      color(cr, 0xf38ba8, 1.0);
+      color(cr, ERROR, 1.0);
       label(
         cr,
         error,
         (left + 65, PANEL_Y + 12, MONITOR_X - left - 73),
         11,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
     }
     let music_rows = model.music_audio_rows();
     if music_rows > 0 {
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         "Music",
         (left, PANEL_Y + 114, PANEL_WIDTH - 24),
         12,
-        Weight::Semibold,
-        Alignment::Left,
+        Semibold,
+        Left,
       );
       if let Some(status) = model
         .mic_error
         .as_deref()
         .or(model.mic_pending.then_some("Connecting music to mic…"))
       {
-        color(
-          cr,
-          if model.mic_pending {
-            0xf9e2af
-          } else {
-            0xf38ba8
-          },
-          1.0,
-        );
+        color(cr, if model.mic_pending { 0xf9e2af } else { ERROR }, 1.0);
         label(
           cr,
           status,
           (left + 50, PANEL_Y + 114, PANEL_WIDTH - 74),
           11,
-          Weight::Normal,
-          Alignment::Right,
+          Normal,
+          Right,
         );
       }
       for channel in MusicChannel::ALL.into_iter().take(music_rows) {
@@ -4107,14 +4038,14 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       return Ok(());
     }
     let app_top = PANEL_Y + model.app_audio_y();
-    color(cr, 0xa6adc8, 1.0);
+    color(cr, DIM, 1.0);
     label(
       cr,
       "Applications",
       (left, app_top - 21, PANEL_WIDTH - 24),
       12,
-      Weight::Semibold,
-      Alignment::Left,
+      Semibold,
+      Left,
     );
     let offset = model.offset.min(model.count().saturating_sub(VISIBLE_ROWS));
     for (row, stream) in model
@@ -4133,16 +4064,16 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         .to_uppercase()
         .to_string();
       picture(cr, icon, left, y + 8, 23, &initial)?;
-      color(cr, 0xcdd6f4, 1.0);
+      color(cr, TEXT, 1.0);
       label(
         cr,
         &stream.name,
         (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
         13,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         if stream.id.recording {
@@ -4152,8 +4083,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         },
         (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
         10,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
       draw_volume(
         cr,
@@ -4170,19 +4101,21 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     return paint_calendar(cr, model);
   }
   if model.panel == Panel::History {
-    round(
+    fill_round(
       cr,
-      HISTORY_TAB_X,
-      HISTORY_TAB_Y,
-      HISTORY_TRACK_WIDTH,
-      HISTORY_TAB_HEIGHT,
+      (
+        HISTORY_TAB_X,
+        HISTORY_TAB_Y,
+        HISTORY_TRACK_WIDTH,
+        HISTORY_TAB_HEIGHT,
+      ),
       8.0,
-    );
-    color(cr, 0xcdd6f4, 0.06);
-    cr.fill()?;
+      TEXT,
+      0.06,
+    )?;
     for (section, name, x, width) in model.history_tabs() {
       let selected = model.history_tab == section;
-      let hovered = inside(model.bar_pointer, x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
+      let hovered = model.hovering(x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
       if selected || hovered {
         round(
           cr,
@@ -4193,37 +4126,37 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
           6.0,
         );
         if selected {
-          color(cr, 0xcba6f7, 0.20);
+          color(cr, ACCENT, 0.20);
         } else {
-          color(cr, 0xcdd6f4, 0.07);
+          color(cr, TEXT, 0.07);
         }
         cr.fill()?;
       }
-      let weight = if selected {
-        Weight::Semibold
-      } else {
-        Weight::Normal
-      };
+      let weight = if selected { Semibold } else { Normal };
       let (text_width, text_height) = text_layout(cr, name, 12, weight).pixel_size();
       color(
         cr,
         match (selected, hovered) {
-          (true, _) => 0xcba6f7,
-          (false, true) => 0xcdd6f4,
-          (false, false) => 0xa6adc8,
+          (true, _) => ACCENT,
+          (false, true) => TEXT,
+          (false, false) => DIM,
         },
         1.0,
       );
       label(
         cr,
         name,
-        (x, HISTORY_TAB_Y + (HISTORY_TAB_HEIGHT - text_height) / 2, width),
+        (
+          x,
+          HISTORY_TAB_Y + (HISTORY_TAB_HEIGHT - text_height) / 2,
+          width,
+        ),
         12,
         weight,
-        Alignment::Center,
+        Center,
       );
       if model.has_unseen(section) {
-        color(cr, 0xcba6f7, 1.0);
+        color(cr, ACCENT, 1.0);
         cr.arc(
           f64::from(x + (width + text_width) / 2 + 6),
           f64::from(HISTORY_TAB_Y + HISTORY_TAB_HEIGHT / 2),
@@ -4236,18 +4169,16 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     if model.clearable() {
       let y = model.clear_y();
-      let hovered = inside(
-        model.bar_pointer,
-        HISTORY_TAB_X,
-        y,
-        HISTORY_TRACK_WIDTH,
-        CLEAR_HEIGHT,
-      );
-      round(cr, HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT, 7.0);
-      color(cr, 0xcdd6f4, if hovered { 0.15 } else { 0.07 });
-      cr.fill()?;
-      color(cr, if hovered { 0xcdd6f4 } else { 0xa6adc8 }, 1.0);
-      let text_height = text_layout(cr, "Clear", 12, Weight::Semibold).pixel_size().1;
+      let hovered = model.hovering(HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT);
+      fill_round(
+        cr,
+        (HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT),
+        7.0,
+        TEXT,
+        if hovered { 0.15 } else { 0.07 },
+      )?;
+      color(cr, if hovered { TEXT } else { DIM }, 1.0);
+      let text_height = text_layout(cr, "Clear", 12, Semibold).pixel_size().1;
       label(
         cr,
         "Clear",
@@ -4257,8 +4188,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
           HISTORY_TRACK_WIDTH,
         ),
         12,
-        Weight::Semibold,
-        Alignment::Center,
+        Semibold,
+        Center,
       );
     }
     for (row, index) in model.visible_history().enumerate() {
@@ -4266,26 +4197,18 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       let notice = &model.notices[index];
       let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
       let dismiss_y = y + 3;
-      let close_hovered = inside(
-        model.bar_pointer,
-        dismiss_x,
-        dismiss_y,
-        POPUP_CLOSE_SIZE,
-        POPUP_CLOSE_SIZE,
-      );
-      if inside(
-        model.bar_pointer,
-        left - 4,
-        y - 2,
-        PANEL_WIDTH - 16,
-        ROW_HEIGHT - 2,
-      ) {
-        round(cr, left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2, 6.0);
-        color(cr, 0xcba6f7, 0.12);
-        cr.fill()?;
+      let close_hovered = model.hovering(dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE);
+      if model.hovering(left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
+        fill_round(
+          cr,
+          (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
+          6.0,
+          ACCENT,
+          0.12,
+        )?;
       }
       if !notice.seen {
-        color(cr, 0xcba6f7, 1.0);
+        color(cr, ACCENT, 1.0);
         cr.arc(
           f64::from(left + 2),
           f64::from(y + 8),
@@ -4306,23 +4229,23 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       } else {
         dismiss_x - text_x - 4
       };
-      color(cr, if notice.seen { 0xa6adc8 } else { 0xcdd6f4 }, 1.0);
+      color(cr, if notice.seen { DIM } else { TEXT }, 1.0);
       label(
         cr,
         &notice.summary,
         (text_x, y, text_width),
         13,
-        Weight::Semibold,
-        Alignment::Left,
+        Semibold,
+        Left,
       );
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         &notice.body,
         (text_x, y + 16, text_width),
         11,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
       if !notice.mirrored {
         dismissal(cr, dismiss_x, dismiss_y, close_hovered)?;
@@ -4334,8 +4257,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       "Tray",
       (left, PANEL_Y + 10, PANEL_WIDTH - 24),
       14,
-      Weight::Semibold,
-      Alignment::Left,
+      Semibold,
+      Left,
     );
     for (row, item) in model
       .trays
@@ -4345,35 +4268,33 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       .enumerate()
     {
       let y = PANEL_Y + 34 + row as i32 * ROW_HEIGHT;
-      if inside(
-        model.bar_pointer,
-        left - 4,
-        y,
-        PANEL_WIDTH - 16,
-        ROW_HEIGHT - 2,
-      ) {
-        round(cr, left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2, 6.0);
-        color(cr, 0xcba6f7, 0.12);
-        cr.fill()?;
+      if model.hovering(left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
+        fill_round(
+          cr,
+          (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
+          6.0,
+          ACCENT,
+          0.12,
+        )?;
       }
       picture(cr, item.image.as_ref(), left, y + 4, 26, "•")?;
-      color(cr, 0xcdd6f4, 1.0);
+      color(cr, TEXT, 1.0);
       label(
         cr,
         &item.title,
         (left + 36, y + 9, PANEL_WIDTH - 60),
         13,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
     }
   }
   if model.count() == 0 {
     if model.panel == Panel::History {
       let text = "No notifications";
-      let height = text_layout(cr, text, 13, Weight::Normal).pixel_size().1;
+      let height = text_layout(cr, text, 13, Normal).pixel_size().1;
       let top = HISTORY_TAB_Y + HISTORY_TAB_HEIGHT;
-      color(cr, 0xa6adc8, 0.75);
+      color(cr, DIM, 0.75);
       label(
         cr,
         text,
@@ -4383,18 +4304,18 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
           PANEL_WIDTH - 24,
         ),
         13,
-        Weight::Normal,
-        Alignment::Center,
+        Normal,
+        Center,
       );
     } else {
-      color(cr, 0xa6adc8, 1.0);
+      color(cr, DIM, 1.0);
       label(
         cr,
         "No tray items",
         (left, PANEL_Y + 42, PANEL_WIDTH - 24),
         13,
-        Weight::Normal,
-        Alignment::Left,
+        Normal,
+        Left,
       );
     }
   }
@@ -4402,28 +4323,19 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
 }
 
 fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo::Result<()> {
-  if inside(
-    model.bar_pointer,
-    x,
-    CALENDAR_NAV_Y,
-    CALENDAR_NAV_SIZE,
-    CALENDAR_NAV_SIZE,
-  ) {
-    round(
+  if model.hovering(x, CALENDAR_NAV_Y, CALENDAR_NAV_SIZE, CALENDAR_NAV_SIZE) {
+    fill_round(
       cr,
-      x,
-      CALENDAR_NAV_Y,
-      CALENDAR_NAV_SIZE,
-      CALENDAR_NAV_SIZE,
+      (x, CALENDAR_NAV_Y, CALENDAR_NAV_SIZE, CALENDAR_NAV_SIZE),
       6.0,
-    );
-    color(cr, 0xcba6f7, 0.25);
-    cr.fill()?;
+      ACCENT,
+      0.25,
+    )?;
   }
   let center = f64::from(x + CALENDAR_NAV_SIZE / 2);
   let middle = f64::from(CALENDAR_NAV_Y + CALENDAR_NAV_SIZE / 2);
   let reach = if forward { -2.5 } else { 2.5 };
-  color(cr, 0xcdd6f4, 1.0);
+  color(cr, TEXT, 1.0);
   cr.save()?;
   cr.set_line_width(1.6);
   cr.set_line_cap(cairo::LineCap::Round);
@@ -4454,65 +4366,47 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   let away = model.calendar_offset != 0;
   if let Some(title) = model.calendar_title() {
     let end = if away { header.today } else { header.tabs };
-    color(cr, 0xcdd6f4, 1.0);
+    color(cr, TEXT, 1.0);
     // The compact month header leaves room for the longest month at 13px.
     header_label(
       cr,
       &title,
       (header.left, end - 6 - header.left),
       13,
-      Weight::Semibold,
-      Alignment::Left,
+      Semibold,
+      Left,
     );
   }
   if away {
-    let hovered = inside(
-      model.bar_pointer,
-      header.today,
-      CALENDAR_NAV_Y,
-      TODAY_WIDTH,
-      CALENDAR_NAV_SIZE,
-    );
-    round(
+    let hovered = model.hovering(header.today, CALENDAR_NAV_Y, TODAY_WIDTH, CALENDAR_NAV_SIZE);
+    fill_round(
       cr,
-      header.today,
-      CALENDAR_NAV_Y,
-      TODAY_WIDTH,
-      CALENDAR_NAV_SIZE,
+      (header.today, CALENDAR_NAV_Y, TODAY_WIDTH, CALENDAR_NAV_SIZE),
       7.0,
-    );
-    color(cr, 0xcdd6f4, if hovered { 0.15 } else { 0.07 });
-    cr.fill()?;
-    color(cr, if hovered { 0xcdd6f4 } else { 0xa6adc8 }, 1.0);
+      TEXT,
+      if hovered { 0.15 } else { 0.07 },
+    )?;
+    color(cr, if hovered { TEXT } else { DIM }, 1.0);
     header_label(
       cr,
       "Today",
       (header.today, TODAY_WIDTH),
       12,
-      Weight::Semibold,
-      Alignment::Center,
+      Semibold,
+      Center,
     );
   }
   let track = header.previous - 6 - header.tabs;
-  round(
+  fill_round(
     cr,
-    header.tabs,
-    CALENDAR_NAV_Y,
-    track,
-    CALENDAR_NAV_SIZE,
+    (header.tabs, CALENDAR_NAV_Y, track, CALENDAR_NAV_SIZE),
     8.0,
-  );
-  color(cr, 0xcdd6f4, 0.06);
-  cr.fill()?;
+    TEXT,
+    0.06,
+  )?;
   for (view, name, x, width) in model.calendar_tabs() {
     let selected = model.calendar_view == view;
-    let hovered = inside(
-      model.bar_pointer,
-      x,
-      CALENDAR_NAV_Y,
-      width,
-      CALENDAR_NAV_SIZE,
-    );
+    let hovered = model.hovering(x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE);
     if selected || hovered {
       round(
         cr,
@@ -4523,27 +4417,15 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
         6.0,
       );
       if selected {
-        color(cr, 0xcba6f7, 0.20);
+        color(cr, ACCENT, 0.20);
       } else {
-        color(cr, 0xcdd6f4, 0.07);
+        color(cr, TEXT, 0.07);
       }
       cr.fill()?;
     }
-    color(
-      cr,
-      if selected || hovered {
-        0xcdd6f4
-      } else {
-        0xa6adc8
-      },
-      1.0,
-    );
-    let weight = if selected {
-      Weight::Semibold
-    } else {
-      Weight::Normal
-    };
-    header_label(cr, name, (x, width), 12, weight, Alignment::Center);
+    color(cr, if selected || hovered { TEXT } else { DIM }, 1.0);
+    let weight = if selected { Semibold } else { Normal };
+    header_label(cr, name, (x, width), 12, weight, Center);
   }
   calendar_chevron(cr, model, header.previous, false)?;
   calendar_chevron(cr, model, header.next, true)
@@ -4558,7 +4440,7 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
     return Ok(());
   };
   let left = PANEL_X + 12;
-  color(cr, 0xa6adc8, 1.0);
+  color(cr, DIM, 1.0);
   for (column, name) in WEEKDAYS.into_iter().enumerate() {
     label(
       cr,
@@ -4569,8 +4451,8 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
         CALENDAR_CELL,
       ),
       11,
-      Weight::Semibold,
-      Alignment::Center,
+      Semibold,
+      Center,
     );
   }
   let selected = model.calendar_day();
@@ -4586,30 +4468,38 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
     let circle_y = y + 2;
     let radius = f64::from(CALENDAR_DAY / 2);
     if day == today {
-      round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
-      color(cr, 0xcba6f7, 1.0);
-      cr.fill()?;
+      fill_round(
+        cr,
+        (circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY),
+        radius,
+        ACCENT,
+        1.0,
+      )?;
     } else if day == selected {
       round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
-      color(cr, 0xcba6f7, 0.18);
+      color(cr, ACCENT, 0.18);
       cr.fill_preserve()?;
-      color(cr, 0xcba6f7, 0.9);
+      color(cr, ACCENT, 0.9);
       cr.set_line_width(1.5);
       cr.stroke()?;
-    } else if inside(model.bar_pointer, x, y, CALENDAR_CELL, CALENDAR_ROW) {
-      round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
-      color(cr, 0xcba6f7, 0.12);
-      cr.fill()?;
+    } else if model.hovering(x, y, CALENDAR_CELL, CALENDAR_ROW) {
+      fill_round(
+        cr,
+        (circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY),
+        radius,
+        ACCENT,
+        0.12,
+      )?;
     }
     let weight = if day == today {
       color(cr, 0x1e1e2e, 1.0);
-      Weight::Bold
+      Bold
     } else if current {
-      color(cr, 0xcdd6f4, 1.0);
-      Weight::Normal
+      color(cr, TEXT, 1.0);
+      Normal
     } else {
-      color(cr, 0xa6adc8, 0.45);
-      Weight::Normal
+      color(cr, DIM, 0.45);
+      Normal
     };
     let text = date.day_of_month().to_string();
     let height = text_layout(cr, &text, 12, weight).pixel_size().1;
@@ -4619,7 +4509,7 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       (x, circle_y + (CALENDAR_DAY - height) / 2, CALENDAR_CELL),
       12,
       weight,
-      Alignment::Center,
+      Center,
     );
     let mut colors = Vec::with_capacity(3);
     for entry in model.day_events(day) {
@@ -4644,7 +4534,7 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       cr.fill()?;
     }
   }
-  color(cr, 0xa6adc8, 0.15);
+  color(cr, DIM, 0.15);
   cr.rectangle(
     f64::from(left),
     f64::from(CALENDAR_DIVIDER_Y),
@@ -4654,15 +4544,15 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
   cr.fill()?;
   if model.count() == 0 {
     let text = "No events";
-    let height = text_layout(cr, text, 13, Weight::Normal).pixel_size().1;
-    color(cr, 0xa6adc8, 0.75);
+    let height = text_layout(cr, text, 13, Normal).pixel_size().1;
+    color(cr, DIM, 0.75);
     label(
       cr,
       text,
       (left, AGENDA_Y + (AGENDA_ROW - height) / 2, PANEL_WIDTH - 24),
       13,
-      Weight::Normal,
-      Alignment::Center,
+      Normal,
+      Center,
     );
   }
   for (row, entry) in model
@@ -4672,26 +4562,24 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
     .enumerate()
   {
     let y = AGENDA_Y + row as i32 * AGENDA_ROW;
-    round(cr, left, y + 6, 3, AGENDA_ROW - 12, 1.5);
-    color(cr, entry.color, 1.0);
-    cr.fill()?;
-    color(cr, 0xcdd6f4, 1.0);
+    fill_round(cr, (left, y + 6, 3, AGENDA_ROW - 12), 1.5, entry.color, 1.0)?;
+    color(cr, TEXT, 1.0);
     label(
       cr,
       &entry.title,
       (left + 12, y + 4, PANEL_WIDTH - 36),
       13,
-      Weight::Normal,
-      Alignment::Left,
+      Normal,
+      Left,
     );
-    color(cr, 0xa6adc8, 1.0);
+    color(cr, DIM, 1.0);
     label(
       cr,
       &entry.time(selected),
       (left + 12, y + 21, PANEL_WIDTH - 36),
       11,
-      Weight::Normal,
-      Alignment::Left,
+      Normal,
+      Left,
     );
   }
   Ok(())
@@ -4710,18 +4598,18 @@ fn paint_week_item(
   let radius = WEEK_RADIUS.min(f64::from(item.height.min(item.width)) / 2.0);
   round(cr, item.x, y, item.width, item.height, radius);
   let Some(entry) = item.entry.map(|index| &model.calendar.entries[index]) else {
-    color(cr, 0xcdd6f4, 0.1);
+    color(cr, TEXT, 0.1);
     cr.fill()?;
     let text = format!("+{}", item.hidden);
-    let height = text_layout(cr, &text, 10, Weight::Semibold).pixel_size().1;
-    color(cr, 0xa6adc8, 1.0);
+    let height = text_layout(cr, &text, 10, Semibold).pixel_size().1;
+    color(cr, DIM, 1.0);
     label(
       cr,
       &text,
       (item.x, y + (item.height - height) / 2, item.width),
       10,
-      Weight::Semibold,
-      Alignment::Center,
+      Semibold,
+      Center,
     );
     return Ok(());
   };
@@ -4737,12 +4625,12 @@ fn paint_week_item(
   if width < 12 {
     return Ok(());
   }
-  let layout = text_layout(cr, &entry.title, 11, Weight::Semibold);
+  let layout = text_layout(cr, &entry.title, 11, Semibold);
   layout.set_width(width * SCALE);
   layout.set_wrap(pango::WrapMode::Word);
   // Split lanes center their title unless a word overflows, which then fades out from the left.
   if item.width < WEEK_COLUMN - 2 && layout.pixel_extents().1.width() <= width {
-    layout.set_alignment(Alignment::Center);
+    layout.set_alignment(Center);
   }
   // Collects the top, bottom, start and overflow of the lines that fit, and always the first.
   let mut lines = Vec::new();
@@ -4786,7 +4674,7 @@ fn paint_week_item(
   cr.restore()?;
   // The last line of a cut title runs on unwrapped.
   if cut {
-    let rest = text_layout(cr, &entry.title[start as usize..], 11, Weight::Semibold);
+    let rest = text_layout(cr, &entry.title[start as usize..], 11, Semibold);
     cr.move_to(f64::from(left), f64::from(text_y + last_top));
     pangocairo::functions::show_layout(cr, &rest);
   }
@@ -4813,14 +4701,14 @@ fn paint_week_item(
 
 /// Paints an hour such as `7 AM` with a smaller suffix, right-aligned in the gutter and centered on `line`.
 fn paint_hour_label(cr: &Context, hour: i32, line: i32, alpha: f64) {
-  let number = text_layout(cr, &((hour + 11) % 12 + 1).to_string(), 11, Weight::Medium);
-  let suffix = text_layout(cr, if hour < 12 { "AM" } else { "PM" }, 9, Weight::Medium);
+  let number = text_layout(cr, &((hour + 11) % 12 + 1).to_string(), 11, Medium);
+  let suffix = text_layout(cr, if hour < 12 { "AM" } else { "PM" }, 9, Medium);
   let (number_width, number_height) = number.pixel_size();
   let suffix_width = suffix.pixel_size().0;
   let number_y = f64::from(line) - f64::from(number_height) / 2.0;
   let baseline = number_y + f64::from(number.baseline() - suffix.baseline()) / f64::from(SCALE);
   let right = f64::from(WEEK_COLUMNS_X - 6);
-  color(cr, 0xa6adc8, alpha);
+  color(cr, DIM, alpha);
   cr.move_to(right - f64::from(suffix_width), baseline);
   pangocairo::functions::show_layout(cr, &suffix);
   cr.move_to(right - f64::from(suffix_width + 2 + number_width), number_y);
@@ -4834,14 +4722,14 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
   for (column, name) in (0..).zip(WEEKDAYS) {
     let day = start + column;
     let x = WEEK_COLUMNS_X + column * WEEK_COLUMN;
-    color(cr, if day == today { 0xcba6f7 } else { 0xa6adc8 }, 1.0);
+    color(cr, if day == today { ACCENT } else { DIM }, 1.0);
     label(
       cr,
       name,
       (x, WEEK_WEEKDAYS_Y, WEEK_COLUMN),
       11,
-      Weight::Semibold,
-      Alignment::Center,
+      Semibold,
+      Center,
     );
     let Some(date) = crate::calendar::date(day) else {
       continue;
@@ -4849,14 +4737,18 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     let weight = if day == today {
       let circle_x = x + (WEEK_COLUMN - WEEK_DATE) / 2;
       let radius = f64::from(WEEK_DATE / 2);
-      round(cr, circle_x, WEEK_DATE_Y, WEEK_DATE, WEEK_DATE, radius);
-      color(cr, 0xcba6f7, 1.0);
-      cr.fill()?;
+      fill_round(
+        cr,
+        (circle_x, WEEK_DATE_Y, WEEK_DATE, WEEK_DATE),
+        radius,
+        ACCENT,
+        1.0,
+      )?;
       color(cr, 0x1e1e2e, 1.0);
-      Weight::Bold
+      Bold
     } else {
-      color(cr, 0xcdd6f4, 1.0);
-      Weight::Normal
+      color(cr, TEXT, 1.0);
+      Normal
     };
     let text = date.day_of_month().to_string();
     let height = text_layout(cr, &text, 12, weight).pixel_size().1;
@@ -4866,7 +4758,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
       (x, WEEK_DATE_Y + (WEEK_DATE - height) / 2, WEEK_COLUMN),
       12,
       weight,
-      Alignment::Center,
+      Center,
     );
   }
   for chip in &model.week_chips().0 {
@@ -4919,7 +4811,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
       color(cr, 0x313244, 0.55);
       if start + column == today {
         cr.fill_preserve()?;
-        color(cr, 0xcba6f7, 0.16);
+        color(cr, ACCENT, 0.16);
       }
       cr.fill()?;
     }
@@ -4949,7 +4841,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     if covered {
       color(cr, WEEK_INK, 0.6);
     } else {
-      color(cr, 0xcba6f7, 1.0);
+      color(cr, ACCENT, 1.0);
     }
     cr.stroke()?;
   }
@@ -4973,18 +4865,21 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     return Ok(());
   };
   let time = entry.time(day);
-  let (time_width, time_height) = text_layout(cr, &time, 11, Weight::Normal).pixel_size();
-  let (title_width, title_height) =
-    text_layout(cr, &entry.title, 12, Weight::Semibold).pixel_size();
+  let (time_width, time_height) = text_layout(cr, &time, 11, Normal).pixel_size();
+  let (title_width, title_height) = text_layout(cr, &entry.title, 12, Semibold).pixel_size();
   let height = 28;
   let title_x = 28 + time_width + 10;
   let width = (title_x + title_width + 14).min(columns - 16);
   let x = WEEK_COLUMNS_X + (columns - width) / 2;
   let lower = (model.bar_pointer).is_some_and(|(_, y)| y > f64::from(top + WEEK_VIEW_HEIGHT / 2));
   let y = if lower { top + 8 } else { bottom - 8 - height };
-  round(cr, x, y, width, height, f64::from(height) / 2.0);
-  color(cr, 0x11111b, 0.94);
-  cr.fill()?;
+  fill_round(
+    cr,
+    (x, y, width, height),
+    f64::from(height) / 2.0,
+    0x11111b,
+    0.94,
+  )?;
   cr.arc(
     f64::from(x + 16),
     f64::from(y + height / 2),
@@ -4994,16 +4889,16 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
   );
   color(cr, entry.color, 1.0);
   cr.fill()?;
-  color(cr, 0xa6adc8, 1.0);
+  color(cr, DIM, 1.0);
   label(
     cr,
     &time,
     (x + 28, y + (height - time_height) / 2, time_width + 2),
     11,
-    Weight::Normal,
-    Alignment::Left,
+    Normal,
+    Left,
   );
-  color(cr, 0xcdd6f4, 1.0);
+  color(cr, TEXT, 1.0);
   label(
     cr,
     &entry.title,
@@ -5013,8 +4908,8 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
       width - title_x - 14,
     ),
     12,
-    Weight::Semibold,
-    Alignment::Left,
+    Semibold,
+    Left,
   );
   Ok(())
 }
@@ -5030,7 +4925,9 @@ pub fn paint(cr: &Context, model: &Model, layer: Layer) -> cairo::Result<()> {
   if layer == Layer::Popup {
     let pointer = model.popup_at_pointer();
     for (row, (notice, y)) in model.popups().zip(model.popup_rows()).enumerate() {
-      let target = pointer.filter(|(hovered, _)| *hovered == row).map(|(_, target)| target);
+      let target = pointer
+        .filter(|(hovered, _)| *hovered == row)
+        .map(|(_, target)| target);
       cr.save()?;
       cr.translate(0.0, f64::from(y));
       paint_popup(
@@ -5062,16 +4959,20 @@ fn paint_popup(
   hovered: bool,
   hovered_action: Option<usize>,
 ) -> cairo::Result<()> {
-  round(cr, 0, 0, POPUP_WIDTH, POPUP_HEIGHT, POPUP_RADIUS);
-  color(cr, if hovered { 0x29283b } else { 0x1e1e2e }, model.opacity);
-  cr.fill()?;
+  fill_round(
+    cr,
+    (0, 0, POPUP_WIDTH, POPUP_HEIGHT),
+    POPUP_RADIUS,
+    if hovered { 0x29283b } else { 0x1e1e2e },
+    model.opacity,
+  )?;
   let width = POPUP_WIDTH - 1;
   let height = POPUP_HEIGHT - 1;
   let radius = POPUP_RADIUS - 0.5;
   cr.save()?;
   cr.translate(0.5, 0.5);
   round(cr, 0, 0, width, height, radius);
-  color(cr, 0xcba6f7, 0.25);
+  color(cr, ACCENT, 0.25);
   cr.set_line_width(1.0);
   cr.stroke_preserve()?;
   if let Some(countdown) = &notice.countdown {
@@ -5080,7 +4981,7 @@ fn paint_popup(
       let perimeter = f64::from(2 * (width + height)) - (8.0 - std::f64::consts::TAU) * radius;
       cr.set_line_cap(cairo::LineCap::Round);
       cr.set_dash(&[perimeter * fraction.min(1.0), perimeter], 0.0);
-      color(cr, 0xcba6f7, 0.72);
+      color(cr, ACCENT, 0.72);
       cr.stroke()?;
     }
   }
@@ -5100,20 +5001,13 @@ fn paint_popup(
     &notice.summary,
     (text_x, 13, header_width),
     15,
-    Weight::Semibold,
-    Alignment::Left,
+    Semibold,
+    Left,
   );
   dismissal(cr, POPUP_CLOSE_X, POPUP_CLOSE_Y, close_hovered)?;
   if let Some(source) = source {
-    color(cr, 0xa6adc8, 0.88);
-    label(
-      cr,
-      source,
-      (text_x, 33, header_width),
-      12,
-      Weight::Normal,
-      Alignment::Left,
-    );
+    color(cr, DIM, 0.88);
+    label(cr, source, (text_x, 33, header_width), 12, Normal, Left);
   }
   color(cr, 0xbac2de, 1.0);
   label_lines(
@@ -5125,8 +5019,8 @@ fn paint_popup(
       POPUP_WIDTH - 2 * POPUP_PADDING,
     ),
     13,
-    Weight::Normal,
-    Alignment::Left,
+    Normal,
+    Left,
     match (has_header, has_actions) {
       (true, true) => 2,
       (false, false) => 4,
@@ -5143,15 +5037,8 @@ fn paint_popup(
     }
     round(cr, x, y, w, h, 6.0);
     cr.fill()?;
-    color(cr, if action_hovered { 0xf5f3ff } else { 0xcdd6f4 }, 1.0);
-    label(
-      cr,
-      action,
-      (x + 6, y + 4, w - 12),
-      12,
-      Weight::Semibold,
-      Alignment::Center,
-    );
+    color(cr, if action_hovered { 0xf5f3ff } else { TEXT }, 1.0);
+    label(cr, action, (x + 6, y + 4, w - 12), 12, Semibold, Center);
   }
   Ok(())
 }
@@ -5303,7 +5190,7 @@ impl BarRegion {
       Self::Timeline => paint_timeline(cr, model),
       Self::Lyrics => paint_lyrics(cr, model),
       Self::MusicTitle => player_title(cr, model),
-      Self::MusicList => paint_music_library(cr, model, MUSIC_LEFT),
+      Self::MusicList => paint_music_library(cr, model),
       Self::Search => {
         let left = MUSIC_LEFT;
         paint_search_field(cr, model, left, PLAYER_X - left - 8)
@@ -5344,42 +5231,24 @@ fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
 }
 
 fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
-  for ((left, width), hover) in BUTTONS.into_iter().zip(&model.hover) {
+  for ((_, left, width), hover) in BUTTONS.into_iter().zip(&model.hover) {
     let opacity = hover.opacity();
     if opacity > 0.0 {
-      round(cr, left + 4, 5, width - 8, HEIGHT - 10, 8.0);
-      color(cr, 0xcba6f7, opacity * 0.17);
-      cr.fill()?;
+      fill_round(
+        cr,
+        (left + 4, 5, width - 8, HEIGHT - 10),
+        8.0,
+        ACCENT,
+        opacity * 0.17,
+      )?;
     }
   }
-  color(
-    cr,
-    if model.panel == Panel::Time {
-      0xcba6f7
-    } else {
-      0xcdd6f4
-    },
-    1.0,
-  );
+  let icon_color = |panel, active| color(cr, if model.panel == panel { active } else { TEXT }, 1.0);
+  icon_color(Panel::Time, ACCENT);
   if let Ok(now) = DateTime::now_local().and_then(|time| time.format("%-I:%M %p")) {
-    label(
-      cr,
-      &now,
-      (CLOCK_X, 11, CLOCK_WIDTH),
-      14,
-      Weight::Semibold,
-      Alignment::Center,
-    );
+    label(cr, &now, (CLOCK_X, 11, CLOCK_WIDTH), 14, Semibold, Center);
   }
-  color(
-    cr,
-    if model.panel == Panel::History {
-      0xcba6f7
-    } else {
-      0xcdd6f4
-    },
-    1.0,
-  );
+  icon_color(Panel::History, ACCENT);
   let bell = f64::from(HISTORY_X + UTILITY_WIDTH / 2);
   cr.set_line_width(1.4);
   cr.new_sub_path();
@@ -5398,19 +5267,11 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.stroke()?;
   }
   if model.history().any(|notice| !notice.seen) {
-    color(cr, 0xcba6f7, 1.0);
+    color(cr, ACCENT, 1.0);
     cr.arc(bell + 9.0, 12.0, 2.5, 0.0, std::f64::consts::TAU);
     cr.fill()?;
   }
-  color(
-    cr,
-    if model.panel == Panel::Tray {
-      0xcba6f7
-    } else {
-      0xcdd6f4
-    },
-    1.0,
-  );
+  icon_color(Panel::Tray, ACCENT);
   let tray = f64::from(TRAY_X + UTILITY_WIDTH / 2);
   for dx in [-6.0, 1.0] {
     for y in [14.0, 21.0] {
@@ -5418,25 +5279,9 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
   }
   cr.fill()?;
-  color(
-    cr,
-    if model.panel == Panel::Audio {
-      0xcba6f7
-    } else {
-      0xcdd6f4
-    },
-    1.0,
-  );
+  icon_color(Panel::Audio, ACCENT);
   paint_speaker(cr, f64::from(AUDIO_X + UTILITY_WIDTH / 2), 20.0)?;
-  color(
-    cr,
-    if model.panel == Panel::Music {
-      model.music_accent()
-    } else {
-      0xcdd6f4
-    },
-    1.0,
-  );
+  icon_color(Panel::Music, model.music_accent());
   let music = f64::from(MUSIC_X + UTILITY_WIDTH / 2);
   cr.new_sub_path();
   cr.arc(music - 2.0, 24.0, 3.0, 0.0, std::f64::consts::TAU);
@@ -5464,22 +5309,15 @@ fn paint_bar(cr: &Context, model: &Model) -> cairo::Result<()> {
     } else {
       format!("{}%", volume.percent)
     };
-    color(cr, 0xcdd6f4, 1.0);
+    color(cr, TEXT, 1.0);
     paint_speaker(cr, f64::from(left + 7), f64::from(y + 14))?;
-    label(
-      cr,
-      &text,
-      (x + width + 6, y + 5, 46),
-      13,
-      Weight::Semibold,
-      Alignment::Right,
-    );
+    label(cr, &text, (x + width + 6, y + 5, 46), 13, Semibold, Right);
     color(cr, 0x45475a, 1.0);
     round(cr, x, y + 12, width, 5, 2.5);
     cr.fill()?;
     let filled = width * i32::from(volume.percent.min(100)) / 100;
     if filled > 0 {
-      color(cr, if volume.muted { 0x7f849c } else { 0xcba6f7 }, 1.0);
+      color(cr, if volume.muted { 0x7f849c } else { ACCENT }, 1.0);
       round(
         cr,
         x,
