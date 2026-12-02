@@ -2,18 +2,18 @@
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use gio::glib::{self, DateTime, MainContext};
+use gio::glib::{DateTime, MainContext};
 use gio::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::inbox;
+use crate::state;
 use crate::ui::Model;
 
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -157,10 +157,6 @@ pub fn week_start(day: i32) -> i32 {
   day - (day + 4).rem_euclid(7)
 }
 
-fn cache_path() -> PathBuf {
-  glib::user_state_dir().join("lintel/calendar.json")
-}
-
 fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
   let mut focus = today() - GRID_DAYS / 2;
   let mut snapshot = None::<Snapshot>;
@@ -183,10 +179,7 @@ fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
     let current = match snapshot {
       Some(ref current) => current,
       None => {
-        let cached = std::fs::read(cache_path())
-          .ok()
-          .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-          .unwrap_or_default();
+        let cached = state::load("calendar.json").unwrap_or_default();
         if send.send_blocking(update(&cached)).is_err() {
           return;
         }
@@ -203,7 +196,7 @@ fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
     let middle = focus + GRID_DAYS / 2;
     let delay = match fetch(middle - PADDING, middle + PADDING) {
       Ok(fresh) => {
-        inbox::save(&cache_path(), &fresh);
+        state::save_private("calendar.json", &fresh);
         if send.send_blocking(update(&fresh)).is_err() {
           return;
         }

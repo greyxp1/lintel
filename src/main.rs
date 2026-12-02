@@ -7,6 +7,7 @@ mod media;
 mod picker;
 mod pinentry;
 mod services;
+mod state;
 mod ui;
 mod wayland;
 

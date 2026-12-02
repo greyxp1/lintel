@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::inbox;
 use crate::picker::vault;
 use crate::services::Services;
+use crate::state;
 use crate::ui::{Notice, NoticeSection};
 
 const MIN_INTERVAL: u64 = 60;
@@ -45,7 +46,9 @@ enum Event {
 
 pub fn watch(services: Rc<Services>, email: String, password_file: Option<PathBuf>) {
   let (send, receive) = async_channel::bounded::<Event>(64);
-  inbox::spawn("mail", move || poll(&email, password_file.as_deref(), &send));
+  inbox::spawn("mail", move || {
+    poll(&email, password_file.as_deref(), &send)
+  });
   MainContext::default().spawn_local(async move {
     while let Ok(event) = receive.recv().await {
       let message = match event {
@@ -76,14 +79,8 @@ pub fn watch(services: Rc<Services>, email: String, password_file: Option<PathBu
   });
 }
 
-fn state_path() -> PathBuf {
-  glib::user_state_dir().join("lintel/mail.json")
-}
-
 fn poll(email: &str, password_file: Option<&Path>, send: &async_channel::Sender<Event>) {
-  let mut state = std::fs::read(state_path())
-    .ok()
-    .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok());
+  let mut state = state::load::<State>("mail.json");
   // Messages already shown in Lintel, whose headers need no new fetch.
   let mut shown = HashSet::<u32>::new();
   let mut backoff = MIN_INTERVAL;
@@ -198,7 +195,7 @@ fn sync(
   });
   if !seeded || newest > current.last_uid {
     current.last_uid = current.last_uid.max(newest);
-    inbox::save(&state_path(), current);
+    state::save_private("mail.json", current);
   }
   Ok(true)
 }
@@ -210,7 +207,13 @@ fn login(email: &str, password_file: Option<&Path>) -> Result<String, String> {
       .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
     None => {
       let mut command = Command::new("rbw");
-      command.args(["get", "--field", "App Password", "accounts.google.com", email]);
+      command.args([
+        "get",
+        "--field",
+        "App Password",
+        "accounts.google.com",
+        email,
+      ]);
       let output = inbox::run(command, None)?;
       if !output.status.success() {
         return Err(failure("rbw", &output.stderr));
@@ -342,7 +345,9 @@ fn sender(from: &str) -> String {
     None => ("", from),
   };
   let name = name.trim();
-  let quoted = name.strip_prefix('"').and_then(|name| name.strip_suffix('"'));
+  let quoted = name
+    .strip_prefix('"')
+    .and_then(|name| name.strip_suffix('"'));
   let mut chars = quoted.unwrap_or(name).chars();
   let name: String = std::iter::from_fn(|| match chars.next()? {
     '\\' => chars.next(),

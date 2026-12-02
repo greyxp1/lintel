@@ -1,15 +1,10 @@
 //! Helpers shared by the GitHub and Gmail inboxes that Lintel mirrors.
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-
-use gio::glib::{FileSetContentsFlags, file_set_contents_full};
-use serde::Serialize;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -64,18 +59,5 @@ pub fn open_url(url: &str) {
       let _ = child.wait();
     }),
     Err(error) => eprintln!("Open {url}: {error}"),
-  }
-}
-
-pub fn save(path: &Path, state: &impl Serialize) {
-  let result: Result<(), Box<dyn std::error::Error>> = (|| {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let contents = serde_json::to_vec(state)?;
-    file_set_contents_full(path, &contents, FileSetContentsFlags::CONSISTENT, 0o600)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-  })();
-  if let Err(error) = result {
-    eprintln!("Save {}: {error}", path.display());
   }
 }

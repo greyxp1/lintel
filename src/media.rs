@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_schema_derive::SchemaSerialize;
 
 use crate::Result as MediaResult;
+use crate::state;
 
 #[derive(Default, Clone, PartialEq)]
 pub struct Track {
@@ -346,25 +347,13 @@ pub struct Playlist {
 }
 
 pub fn save_playlist(playlist: Option<&Playlist>) {
-  use gio::glib::{FileSetContentsFlags, file_set_contents_full, user_state_dir};
-  let directory = user_state_dir().join("lintel");
-  let path = directory.join("playlist.json");
-  let result: MediaResult<()> = (|| {
-    fs::create_dir_all(directory)?;
-    let contents = serde_json::to_vec(&playlist)?;
-    file_set_contents_full(path, &contents, FileSetContentsFlags::CONSISTENT, 0o600)?;
-    Ok(())
-  })();
-  if let Err(error) = result {
+  if let Err(error) = state::write("playlist.json", &playlist) {
     eprintln!("Save music playlist: {error}");
   }
 }
 
 pub fn restore_playlist(queue: &[String], current: &str) -> Option<Playlist> {
-  let path = gio::glib::user_state_dir().join("lintel/playlist.json");
-  if let Ok(contents) = fs::read(path)
-    && let Ok(playlist) = serde_json::from_slice::<Option<Playlist>>(&contents)
-  {
+  if let Some(playlist) = state::load::<Option<Playlist>>("playlist.json") {
     let playlist = playlist?;
     let songs: HashSet<_> = playlist.songs.iter().map(String::as_str).collect();
     return (!playlist.id.is_empty()
@@ -378,13 +367,10 @@ pub fn restore_playlist(queue: &[String], current: &str) -> Option<Playlist> {
   let mut matched = None;
   let cache = gio::glib::user_cache_dir().join("lintel/playlists");
   for entry in fs::read_dir(cache).ok()?.flatten() {
-    let Ok(contents) = fs::read(entry.path()) else {
-      continue;
-    };
-    let Ok(PlaylistReply {
+    let Some(PlaylistReply {
       mut playlist,
       songs,
-    }) = serde_json::from_slice(&contents)
+    }) = state::read(entry.path())
     else {
       continue;
     };
@@ -610,7 +596,7 @@ pub fn cached_library() -> Option<Vec<Playlist>> {
     return None;
   }
   let cache = gio::glib::user_cache_dir().join("lintel/library.json");
-  serde_json::from_slice(&fs::read(cache).ok()?).ok()
+  state::read(cache)
 }
 
 pub fn playlists() -> MediaResult<Library> {

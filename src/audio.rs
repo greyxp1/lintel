@@ -1,3 +1,4 @@
+use crate::state;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -215,31 +216,15 @@ fn set_target(target: &str, value: Option<u8>) -> io::Result<Volume> {
   get_target(target)
 }
 
-fn music_state_path() -> std::path::PathBuf {
-  gio::glib::user_state_dir().join("lintel/music-levels.json")
-}
-
 fn saved_music() -> std::sync::MutexGuard<'static, [Option<Volume>; 2]> {
   static LEVELS: OnceLock<Mutex<[Option<Volume>; 2]>> = OnceLock::new();
   LEVELS
     .get_or_init(|| {
-      let levels = std::fs::read(music_state_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+      let levels = state::load("music-levels.json").unwrap_or_default();
       Mutex::new(levels)
     })
     .lock()
     .unwrap()
-}
-
-fn save_music(levels: &[Option<Volume>; 2]) -> io::Result<()> {
-  use gio::glib::{FileSetContentsFlags, file_set_contents_full};
-  let path = music_state_path();
-  std::fs::create_dir_all(path.parent().unwrap())?;
-  let data = serde_json::to_vec(levels)?;
-  file_set_contents_full(&path, &data, FileSetContentsFlags::CONSISTENT, 0o600)
-    .map_err(io::Error::other)
 }
 
 pub fn set_music(channel: MusicChannel, node: u64, value: Option<u8>) -> io::Result<Volume> {
@@ -247,7 +232,7 @@ pub fn set_music(channel: MusicChannel, node: u64, value: Option<u8>) -> io::Res
   let volume = set_target(&node.to_string(), value)?;
   if saved[channel as usize] != Some(volume) {
     saved[channel as usize] = Some(volume);
-    save_music(&saved)?;
+    state::write("music-levels.json", &*saved)?;
   }
   Ok(volume)
 }
@@ -293,7 +278,7 @@ pub fn music_levels() -> [Option<(u64, Volume)>; 2] {
     Some((node, volume))
   });
   if old != *saved
-    && let Err(error) = save_music(&saved)
+    && let Err(error) = state::write("music-levels.json", &*saved)
   {
     eprintln!("Saving music levels: {error}");
   }

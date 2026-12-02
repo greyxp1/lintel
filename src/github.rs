@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::rc::Rc;
 use std::thread;
@@ -11,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::inbox;
 use crate::media::Art;
 use crate::services::Services;
+use crate::state;
 use crate::ui::{Notice, NoticeSection, image};
 
 const SEEN_LIMIT: usize = 250;
@@ -117,14 +117,8 @@ pub fn watch(services: Rc<Services>) {
   });
 }
 
-fn state_path() -> PathBuf {
-  glib::user_state_dir().join("lintel/github-notifications.json")
-}
-
 fn poll(send: &async_channel::Sender<Event>) {
-  let mut state = std::fs::read(state_path())
-    .ok()
-    .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok());
+  let mut state = state::load::<State>("github-notifications.json");
   let mut avatars = HashMap::<String, Option<Art>>::new();
   // The update time and read state of each thread shown in Lintel, so only changed threads are
   // sent again.
@@ -179,7 +173,12 @@ fn poll(send: &async_channel::Sender<Event>) {
           }
           shown = threads
             .iter()
-            .map(|thread| (thread.id.clone(), (thread.updated_at.clone(), thread.unread)))
+            .map(|thread| {
+              (
+                thread.id.clone(),
+                (thread.updated_at.clone(), thread.unread),
+              )
+            })
             .collect();
           let inbox = shown.keys().map(|id| format!("{PREFIX}{id}")).collect();
           if send.send_blocking(Event::Inbox(inbox)).is_err() {
@@ -193,7 +192,7 @@ fn poll(send: &async_channel::Sender<Event>) {
           trim(&mut current.seen);
           current.last_modified = response.last_modified;
           current.etag = response.etag;
-          inbox::save(&state_path(), current);
+          state::save_private("github-notifications.json", current);
         }
         response.interval.max(MIN_INTERVAL)
       }
