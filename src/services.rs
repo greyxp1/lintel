@@ -508,10 +508,9 @@ impl Services {
       model.notices.remove(index);
     } else if !notice.mirrored
       && model.notices.iter().filter(|n| !n.mirrored).count() >= HISTORY_LIMIT
+      && let Some(index) = model.notices.iter().rposition(|n| !n.mirrored)
     {
-      if let Some(index) = model.notices.iter().rposition(|n| !n.mirrored) {
-        evicted = model.notices.remove(index);
-      }
+      evicted = model.notices.remove(index);
     }
     notice.id = id;
     notice.live = true;
@@ -986,7 +985,7 @@ fn tray_icon(pixmaps: &Variant) -> Option<cairo::ImageSurface> {
       (1..=256).contains(w) && (1..=256).contains(h) && p.len() == (w * h * 4) as usize
     })
     .min_by_key(|(w, h, _)| (32 - (*w).min(*h)).abs())?;
-  for pixel in pixels.chunks_exact_mut(4) {
+  for pixel in pixels.as_chunks_mut::<4>().0 {
     let a = pixel[0];
     let channel = |c| (u16::from(c) * u16::from(a) / 255) as u8;
     let bgra = [channel(pixel[3]), channel(pixel[2]), channel(pixel[1]), a];

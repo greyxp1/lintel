@@ -328,19 +328,17 @@ fn encode_pin_file(bytes: &[u8]) -> Vec<u8> {
 
 fn decode_pin_file(bytes: &[u8]) -> Option<Vec<u8>> {
   let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-  if bytes.len() % 2 != 0 {
+  let (pairs, []) = bytes.as_chunks::<2>() else {
     return None;
-  }
-  bytes
-    .chunks_exact(2)
-    .map(|pair| {
-      let digit = |b| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-      };
-      Some(digit(pair[0])? << 4 | digit(pair[1])?)
-    })
+  };
+  let digit = |b| match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    _ => None,
+  };
+  pairs
+    .iter()
+    .map(|&[hi, lo]| Some(digit(hi)? << 4 | digit(lo)?))
     .collect()
 }
 
