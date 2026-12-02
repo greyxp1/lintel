@@ -6,6 +6,7 @@ mod mail;
 mod media;
 mod picker;
 mod pinentry;
+mod process;
 mod services;
 mod state;
 mod ui;

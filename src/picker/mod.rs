@@ -58,6 +58,10 @@ pub struct Key<'a> {
 }
 
 impl Key<'_> {
+  fn printable(&self) -> bool {
+    !self.ctrl && !self.alt && !self.text.is_empty() && !self.text.chars().any(char::is_control)
+  }
+
   /// The key symbol with `Ctrl+L` and `Ctrl+H` standing in for Enter and Escape.
   pub fn sym(&self) -> u32 {
     match self.sym {
@@ -304,11 +308,7 @@ impl Picker {
         }
         keysyms::KEY_BackSpace => input.pop(),
         keysyms::KEY_u if key.ctrl => input.clear(),
-        _ if !key.ctrl
-          && !key.alt
-          && !key.text.is_empty()
-          && !key.text.chars().any(char::is_control) =>
-        {
+        _ if key.printable() => {
           input.push(key.text);
         }
         _ => return (false, None),
@@ -363,17 +363,11 @@ impl Picker {
           view.hover = None;
           true
         }
-        _ if !key.ctrl
-          && !key.alt
-          && !key.text.is_empty()
-          && !key.text.chars().any(char::is_control) =>
-        {
-          self.edit(|query| {
-            if query.len() < 256 {
-              query.push_str(key.text);
-            }
-          })
-        }
+        _ if key.printable() => self.edit(|query| {
+          if query.len() < 256 {
+            query.push_str(key.text);
+          }
+        }),
         _ => false,
       }
     };
@@ -513,38 +507,14 @@ fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, St
   output(command, input)
 }
 
-fn output(mut command: Process, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn output(command: Process, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
   let program = command.get_program().to_string_lossy().into_owned();
-  let mut child = command
-    .stdin(if input.is_some() {
-      Stdio::piped()
-    } else {
-      Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
+  let child = crate::process::piped(command, input)
     .map_err(|error| format!("Could not run {program}: {error}"))?;
-  if let Some(input) = input
-    && let Some(mut stdin) = child.stdin.take()
-  {
-    let _ = stdin.write_all(input);
-  }
   let output = child
     .wait_with_output()
     .map_err(|error| error.to_string())?;
-  if output.status.success() {
-    return Ok(output.stdout);
-  }
-  let error = String::from_utf8_lossy(&output.stderr);
-  Err(
-    error
-      .lines()
-      .rev()
-      .map(str::trim)
-      .find(|line| !line.is_empty())
-      .map_or_else(|| format!("{program} failed"), str::to_owned),
-  )
+  crate::process::stdout(&program, output)
 }
 
 fn copy(data: &[u8], trim: bool) -> Result<(), String> {

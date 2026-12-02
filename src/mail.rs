@@ -168,10 +168,7 @@ fn login(email: &str, password_file: Option<&Path>) -> Result<String, String> {
         email,
       ]);
       let output = inbox::run(command, None)?;
-      if !output.status.success() {
-        return Err(failure("rbw", &output.stderr));
-      }
-      String::from_utf8_lossy(&output.stdout).into_owned()
+      String::from_utf8_lossy(&crate::process::stdout("rbw", output)?).into_owned()
     }
   };
   let password = password.trim_end_matches(['\r', '\n']);
@@ -200,19 +197,7 @@ fn curl(config: &str) -> Result<Vec<u8>, String> {
   let mut command = Command::new("curl");
   command.args(["--silent", "--show-error", "--config", "-"]);
   let output = inbox::run(command, Some(config.as_bytes()))?;
-  if output.status.success() {
-    Ok(output.stdout)
-  } else {
-    Err(failure("curl", &output.stderr))
-  }
-}
-
-fn failure(program: &str, stderr: &[u8]) -> String {
-  String::from_utf8_lossy(stderr)
-    .lines()
-    .map(str::trim)
-    .rfind(|line| !line.is_empty())
-    .map_or_else(|| format!("{program} failed"), str::to_owned)
+  crate::process::stdout("curl", output)
 }
 
 /// Reads `* N FETCH (...)` responses into each UID's subject and sender. Header literals split a

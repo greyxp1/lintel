@@ -1,7 +1,6 @@
 //! Helpers shared by the GitHub and Gmail inboxes that Lintel mirrors.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -101,23 +100,10 @@ pub fn spawn(name: &str, task: impl FnOnce() + Send + 'static) {
 }
 
 /// Runs `command` with optional stdin, killing it when it outlives the timeout.
-pub fn run(mut command: Command, input: Option<&[u8]>) -> Result<Output, String> {
+pub fn run(command: Command, input: Option<&[u8]>) -> Result<Output, String> {
   let program = command.get_program().to_string_lossy().into_owned();
-  let mut child = command
-    .stdin(if input.is_some() {
-      Stdio::piped()
-    } else {
-      Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .map_err(|error| format!("{program}: {error}"))?;
-  if let Some(input) = input
-    && let Some(mut stdin) = child.stdin.take()
-  {
-    let _ = stdin.write_all(input);
-  }
+  let child =
+    crate::process::piped(command, input).map_err(|error| format!("{program}: {error}"))?;
   let pid = rustix::process::Pid::from_child(&child);
   let (send, receive) = mpsc::channel();
   thread::spawn(move || send.send(child.wait_with_output()));
