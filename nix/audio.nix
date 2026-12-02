@@ -4,10 +4,20 @@
   ...
 }: let
   cfg = config.services.lintel.musicMic;
-  stereo = ["FL" "FR"];
-  loopback = args: {
+  loopback = capture: playback: {
     name = "libpipewire-module-loopback";
-    inherit args;
+    args = {
+      "audio.position" = ["FL" "FR"];
+      "capture.props" = capture;
+      "playback.props" = playback;
+    };
+  };
+  target = name: object: {
+    "node.name" = name;
+    "target.object" = object;
+    "node.dont-fallback" = true;
+    "node.linger" = true;
+    "node.passive" = true;
   };
 in {
   options.services.lintel.musicMic = {
@@ -28,66 +38,32 @@ in {
     services.pipewire.alsa.enable = true;
     services.pipewire.extraConfig.pipewire."92-desktop-shell-music-mic"."context.modules" = [
       (loopback {
-        "audio.position" = stereo;
-        "capture.props" = {
           "node.name" = "desktop_shell_music_sink";
           "media.class" = "Audio/Sink/Internal";
           "node.virtual" = true;
           "priority.session" = 0;
-        };
-        "playback.props" = {
+        } {
           "node.name" = "desktop_shell_music_listen";
           "node.passive" = true;
-        };
-      })
+        })
       (loopback {
-        "audio.position" = stereo;
-        "capture.props" = {
-          "node.name" = "desktop_shell_music_send_capture";
-          "node.autoconnect" = false;
-          "node.passive" = true;
-        };
-        "playback.props" = {
-          "node.name" = "desktop_shell_music_send";
-          "target.object" = "desktop_shell_mix_sink";
-          "node.dont-fallback" = true;
-          "node.linger" = true;
-          "node.passive" = true;
-        };
-      })
+        "node.name" = "desktop_shell_music_send_capture";
+        "node.autoconnect" = false;
+        "node.passive" = true;
+      } (target "desktop_shell_music_send" "desktop_shell_mix_sink"))
       (loopback {
-        "audio.position" = stereo;
-        "capture.props" = {
           "node.name" = "desktop_shell_mix_sink";
           "node.description" = "Microphone mix";
           "media.class" = "Audio/Sink/Internal";
           "node.virtual" = true;
-        };
-        "playback.props" = {
+        } {
           "node.name" = cfg.sourceName;
           "node.description" = "Microphone";
           "media.class" = "Audio/Source";
           "node.virtual" = true;
           "priority.session" = 2000;
-        };
-      })
-      (loopback {
-        "audio.position" = stereo;
-        "capture.props" = {
-          "node.name" = "desktop_shell_voice_capture";
-          "target.object" = cfg.voiceSource;
-          "node.dont-fallback" = true;
-          "node.linger" = true;
-          "node.passive" = true;
-        };
-        "playback.props" = {
-          "node.name" = "desktop_shell_voice_playback";
-          "target.object" = "desktop_shell_mix_sink";
-          "node.dont-fallback" = true;
-          "node.linger" = true;
-          "node.passive" = true;
-        };
-      })
+        })
+      (loopback (target "desktop_shell_voice_capture" cfg.voiceSource) (target "desktop_shell_voice_playback" "desktop_shell_mix_sink"))
     ];
   };
 }
