@@ -171,11 +171,10 @@ fn run() -> Result<()> {
 
   let socket = Path::new(&runtime).join("yt-music-player/ytmd.sock");
   let (router, route_updates, route_worker) = audio::route_worker();
-  let route_model = model.clone();
-  let route_refresh = refresh.clone();
+  let route_display = display.clone();
   MainContext::default().spawn_local(async move {
     while let Ok(update) = route_updates.recv().await {
-      let mut model = route_model.borrow_mut();
+      let mut model = route_display.model.borrow_mut();
       if model.mic_revision != update.revision {
         continue;
       }
@@ -183,22 +182,20 @@ fn run() -> Result<()> {
       model.mic_pending = false;
       model.mic_error = update.error;
       drop(model);
-      route_refresh();
+      route_display.refresh();
     }
   });
 
   let watch_player = {
     let socket = socket.clone();
-    let model = model.clone();
-    let refresh = refresh.clone();
+    let display = display.clone();
     let router = router.clone();
     let watching = Cell::new(false);
     move || {
       if !watching.replace(true) {
         MainContext::default().spawn_local(watch_tracks(
           media::subscribe_tracks(socket.clone()),
-          model.clone(),
-          refresh.clone(),
+          display.clone(),
           router.clone(),
           socket.clone(),
         ));
@@ -209,17 +206,14 @@ fn run() -> Result<()> {
     watch_player();
   }
 
-  let bar_model = model.clone();
-  let bar_refresh = refresh.clone();
-  let audio_model = model.clone();
-  let audio_refresh = refresh.clone();
-  let step_model = model.clone();
-  let step_refresh = refresh.clone();
+  let bar_display = display.clone();
+  let audio_display = display.clone();
+  let step_display = display.clone();
   let pickers = picker::Controller::new(model.clone(), refresh.clone(), services.clone());
   let toggle_picker = pickers.clone();
   services.bind_shell(
     move || {
-      let mut state = bar_model.borrow_mut();
+      let mut state = bar_display.model.borrow_mut();
       if state.bar_grabbed || state.panel != Panel::None {
         state.dismiss_bar();
       } else {
@@ -228,10 +222,10 @@ fn run() -> Result<()> {
       }
       state.pointer_generation = state.pointer_generation.wrapping_add(1);
       drop(state);
-      bar_refresh();
+      bar_display.refresh();
     },
     move || {
-      let mut state = audio_model.borrow_mut();
+      let mut state = audio_display.model.borrow_mut();
       let open = state.panel != Panel::Audio;
       if open {
         state.select(Panel::Audio);
@@ -241,29 +235,29 @@ fn run() -> Result<()> {
       }
       state.pointer_generation = state.pointer_generation.wrapping_add(1);
       drop(state);
-      audio_refresh();
+      audio_display.refresh();
       if open {
-        watch_audio(&audio_model, &audio_refresh);
+        watch_audio(&audio_display);
       }
     },
-    move |step| queue_volume(&step_model, &step_refresh, AudioChange::OutputStep(step)),
+    move |step| queue_volume(&step_display, AudioChange::OutputStep(step)),
     move |mode, search| toggle_picker.toggle(mode, search),
   )?;
 
   let fd = display.desktop.borrow().fd();
-  let display_events = display.clone();
-  let redraw = refresh.clone();
+  let events = display.clone();
   let actions_router = router.clone();
   let monitor = Rc::new(RefCell::new(None::<audio::AudioHelper>));
   glib::unix_fd_add_local(
     fd,
     IOCondition::IN | IOCondition::HUP | IOCondition::ERR,
     move |_, _| {
-      let dispatched = display_events.desktop.borrow_mut().dispatch();
+      let display = &events;
+      let dispatched = display.desktop.borrow_mut().dispatch();
       let actions = match dispatched {
         Ok(actions) => actions,
         Err(error) => {
-          display_events.fail(error);
+          display.fail(error);
           return ControlFlow::Break;
         }
       };
@@ -271,20 +265,19 @@ fn run() -> Result<()> {
         match action {
           Action::Media { command, rewind } => media::control(command, rewind),
           Action::Seek(seconds) => {
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             let target = (state.track.id.clone(), seconds);
             let position = state.track.position;
             let progressing = state.track.progressing_since;
             state.pending_seek = Some(target.clone());
             state.playlist_error = None;
             drop(state);
-            let model = model.clone();
-            let redraw = redraw.clone();
-            redraw();
+            let display = display.clone();
+            display.refresh();
             background(
               move || media::seek(seconds),
               move |succeeded| {
-                let mut state = model.borrow_mut();
+                let mut state = display.model.borrow_mut();
                 if state.pending_seek.as_ref() != Some(&target) {
                   return;
                 }
@@ -298,68 +291,66 @@ fn run() -> Result<()> {
                   state.track.progressing_since = progressing.map(|_| Instant::now());
                 }
                 drop(state);
-                redraw();
+                display.refresh();
               },
             );
           }
           Action::DismissBar => {
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.dismiss_confirmation() {
               drop(state);
-              fetch_small_covers(&model, &redraw);
-              redraw();
+              fetch_small_covers(display);
+              display.refresh();
             } else if state.panel != Panel::None || state.bar_grabbed {
               state.dismiss_bar();
               drop(state);
-              redraw();
+              display.refresh();
             }
           }
           Action::BarFocusLost => {
             let generation = {
-              let state = model.borrow();
+              let state = display.model.borrow();
               if state.bar_hovered() {
                 continue;
               }
               state.pointer_generation
             };
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             glib::timeout_add_local_once(Duration::from_millis(90), move || {
-              let mut state = model.borrow_mut();
+              let mut state = display.model.borrow_mut();
               if state.pointer_generation == generation
                 && !state.bar_hovered()
                 && (state.panel != Panel::None || state.bar_grabbed)
               {
                 state.dismiss_bar();
                 drop(state);
-                redraw();
+                display.refresh();
               }
             });
           }
           Action::MusicTab(tab) => {
             if tab == MusicTab::Lyrics {
-              fetch_lyrics(&model, &redraw);
+              fetch_lyrics(display);
             } else {
-              fetch_small_covers(&model, &redraw);
+              fetch_small_covers(display);
             }
           }
-          Action::Search(query) => search_music(query, &model, &redraw),
+          Action::Search(query) => search_music(query, display),
           Action::AddSong(playlist, song) => {
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.adding_song || !state.signed_in {
               continue;
             }
             state.adding_song = true;
             state.add_feedback = Some(format!("Adding to {}…", playlist.name));
             drop(state);
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             let socket = socket.clone();
             let id = playlist.id.clone();
             media_request(
               move || media::add_song(&id, &song.id),
               move |result| {
-                let mut state = model.borrow_mut();
+                let mut state = display.model.borrow_mut();
                 state.adding_song = false;
                 if !state.signed_in {
                   return;
@@ -375,16 +366,16 @@ fn run() -> Result<()> {
                 });
                 drop(state);
                 if sync {
-                  refresh_active(&model, &redraw, &socket);
+                  refresh_active(&display, &socket);
                 }
-                fetch_small_covers(&model, &redraw);
-                redraw();
+                fetch_small_covers(&display);
+                display.refresh();
               },
             );
           }
           Action::PlayResult(song) => {
             watch_player();
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.playlist_busy {
               continue;
             }
@@ -393,12 +384,11 @@ fn run() -> Result<()> {
             state.playlist_error = None;
             drop(state);
             let socket = socket.clone();
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             media_request(
               move || media::play_result(&socket, song),
               move |result| {
-                let mut state = model.borrow_mut();
+                let mut state = display.model.borrow_mut();
                 state.playlist_busy = false;
                 match result {
                   Ok(()) => {
@@ -408,43 +398,41 @@ fn run() -> Result<()> {
                   Err(error) => state.playlist_error = Some(error),
                 }
                 drop(state);
-                redraw();
+                display.refresh();
               },
             );
           }
           Action::Reorder { expected, from, to } => {
             let socket = socket.clone();
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             media_request(
               move || media::move_queue(&socket, expected.as_ref().clone(), from, to),
               move |result| {
                 if let Err(error) = result {
-                  let mut state = model.borrow_mut();
+                  let mut state = display.model.borrow_mut();
                   state.cancel_queue_drag();
                   state.playlist_error = Some(error);
                   drop(state);
-                  redraw();
+                  display.refresh();
                 }
               },
             );
           }
-          Action::OpenAudio => watch_audio(&model, &redraw),
+          Action::OpenAudio => watch_audio(display),
           Action::ToggleMonitor => {
             if monitor.borrow_mut().take().is_some() {
-              model.borrow_mut().monitoring = false;
+              display.model.borrow_mut().monitoring = false;
             } else {
               match audio::AudioHelper::monitoring() {
                 Ok(helper) => {
                   let pid = helper.pid();
                   monitor.replace(Some(helper));
-                  let mut state = model.borrow_mut();
+                  let mut state = display.model.borrow_mut();
                   state.monitoring = true;
                   state.audio_error = None;
                   drop(state);
                   let monitor = monitor.clone();
-                  let model = model.clone();
-                  let redraw = redraw.clone();
+                  let display = display.clone();
                   glib::timeout_add_local(Duration::from_millis(500), move || {
                     let mut helper = monitor.borrow_mut();
                     let Some(process) = helper.as_mut().filter(|process| process.pid() == pid)
@@ -455,26 +443,26 @@ fn run() -> Result<()> {
                       return ControlFlow::Continue;
                     }
                     helper.take();
-                    let mut state = model.borrow_mut();
+                    let mut state = display.model.borrow_mut();
                     state.monitoring = false;
                     state.audio_error = Some("Mic monitoring stopped".into());
                     drop(state);
-                    redraw();
+                    display.refresh();
                     ControlFlow::Break
                   });
                 }
-                Err(error) => model.borrow_mut().audio_error = Some(error.to_string()),
+                Err(error) => display.model.borrow_mut().audio_error = Some(error.to_string()),
               }
             }
-            redraw();
+            display.refresh();
           }
-          Action::SmallCovers => fetch_small_covers(&model, &redraw),
+          Action::SmallCovers => fetch_small_covers(display),
           Action::Volume(target, value) => {
-            queue_volume(&model, &redraw, AudioChange::Slider(target, value));
+            queue_volume(display, AudioChange::Slider(target, value));
           }
           Action::ToggleMic => {
             watch_player();
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             state.mic_route = !state.mic_route;
             state.mic_pending = state.mic_route;
             state.mic_revision = state.mic_revision.wrapping_add(1);
@@ -484,37 +472,33 @@ fn run() -> Result<()> {
               revision: state.mic_revision,
             });
             drop(state);
-            redraw();
+            display.refresh();
           }
           Action::OpenMusic | Action::SignIn => {
             let sign_in = matches!(action, Action::SignIn);
             if !sign_in && (socket.exists() || media::has_saved_player()) {
               watch_player();
             }
-            let use_cache = !sign_in && !model.borrow().library_checked;
+            let use_cache = !sign_in && !display.model.borrow().library_checked;
             if use_cache && let Some(playlists) = media::cached_library() {
-              model.borrow_mut().set_library(&pinned, playlists);
-              redraw();
+              display.model.borrow_mut().set_library(&pinned, playlists);
+              display.refresh();
             }
-            watch_music_clock(&model, &display_events);
+            watch_music_clock(display);
             let load_gains = {
-              let state = model.borrow();
+              let state = display.model.borrow();
               state.music_mix && state.music_levels.iter().any(Option::is_none)
             };
             if load_gains {
-              refresh_audio(&model, &redraw);
+              refresh_audio(display);
             }
-            fetch_art(&model, &redraw);
-            fetch_small_covers(&model, &redraw);
-            let lyrics = {
-              let state = model.borrow();
-              state.signed_in
-            };
-            if lyrics {
-              fetch_lyrics(&model, &redraw);
+            fetch_art(display);
+            fetch_small_covers(display);
+            if display.model.borrow().signed_in {
+              fetch_lyrics(display);
             }
 
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.library_refreshing
               || state.playlist_busy
               || (!sign_in
@@ -533,22 +517,20 @@ fn run() -> Result<()> {
             drop(state);
             let progress = sign_in.then(|| {
               let (send, receive) = async_channel::bounded(1);
-              let model = model.clone();
-              let redraw = redraw.clone();
+              let display = display.clone();
               MainContext::default().spawn_local(async move {
                 if receive.recv().await.is_ok() {
-                  let mut state = model.borrow_mut();
+                  let mut state = display.model.borrow_mut();
                   if state.library_revision == revision && state.signing_in.is_some() {
                     state.signing_in = Some(ui::SignInStage::Library);
                     drop(state);
-                    redraw();
+                    display.refresh();
                   }
                 }
               });
               send
             });
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             let pinned = pinned.clone();
             media_request(
               move || {
@@ -561,7 +543,7 @@ fn run() -> Result<()> {
                 }
               },
               move |result| {
-                let mut state = model.borrow_mut();
+                let mut state = display.model.borrow_mut();
                 if state.library_revision != revision {
                   return;
                 }
@@ -582,27 +564,26 @@ fn run() -> Result<()> {
                   Err(_) => {}
                 }
                 drop(state);
-                fetch_art(&model, &redraw);
-                fetch_small_covers(&model, &redraw);
-                if model.borrow().signed_in {
-                  fetch_lyrics(&model, &redraw);
+                fetch_art(&display);
+                fetch_small_covers(&display);
+                if display.model.borrow().signed_in {
+                  fetch_lyrics(&display);
                 }
-                redraw();
+                display.refresh();
               },
             );
           }
           Action::SignOut => {
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             state.playlist_busy = true;
             state.library_revision = state.library_revision.wrapping_add(1);
             state.library_refreshing = false;
             drop(state);
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             let pinned = pinned.clone();
             let player_running = socket.exists();
             media_request(media::logout, move |result| {
-              let mut state = model.borrow_mut();
+              let mut state = display.model.borrow_mut();
               state.playlist_busy = false;
               state.playlist_error = result.err();
               if state.playlist_error.is_none() {
@@ -627,12 +608,12 @@ fn run() -> Result<()> {
                 }
               }
               drop(state);
-              redraw();
+              display.refresh();
             });
           }
           Action::Play(playlist) => {
             watch_player();
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.playlist_busy
               || state
                 .selected_playlist
@@ -648,20 +629,18 @@ fn run() -> Result<()> {
             state.loading_playlist = Some(playlist.id.clone());
             state.playlist_error = None;
             drop(state);
-            redraw();
+            display.refresh();
 
             let socket = socket.clone();
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             media_request(
               move || media::prepare_playlist(playlist, bookmark),
               move |prepared| {
                 let finish = {
-                  let model = model.clone();
-                  let redraw = redraw.clone();
+                  let display = display.clone();
                   let socket = socket.clone();
                   move |result: std::result::Result<media::Playlist, String>| {
-                    let mut state = model.borrow_mut();
+                    let mut state = display.model.borrow_mut();
                     state.playlist_busy = false;
                     state.loading_playlist = None;
                     match result {
@@ -693,11 +672,11 @@ fn run() -> Result<()> {
                       .as_ref()
                       .map(|active| if active.partial { 1 } else { 15 });
                     drop(state);
-                    fetch_art(&model, &redraw);
-                    fetch_small_covers(&model, &redraw);
-                    redraw();
+                    fetch_art(&display);
+                    fetch_small_covers(&display);
+                    display.refresh();
                     if let Some(delay) = delay {
-                      watch_playlist(model, redraw, socket, epoch, delay);
+                      watch_playlist(display, socket, epoch, delay);
                     }
                   }
                 };
@@ -708,17 +687,17 @@ fn run() -> Result<()> {
                     return;
                   }
                 };
-                model.borrow_mut().starting_song = prepared
+                display.model.borrow_mut().starting_song = prepared
                   .first_song()
                   .map(|(song, position)| (song.clone(), position));
-                redraw();
-                fetch_art(&model, &redraw);
+                display.refresh();
+                fetch_art(&display);
                 media_request(move || prepared.play(&socket), finish);
               },
             );
           }
           Action::RemoveSong(removal) => {
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             let Some(previous) = state
               .selected_playlist
               .clone()
@@ -735,15 +714,14 @@ fn run() -> Result<()> {
             state.playlist_busy = true;
             state.playlist_error = None;
             drop(state);
-            redraw();
+            display.refresh();
             let socket = socket.clone();
             let player = socket.clone();
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             media_request(
               move || media::remove_song(&player, previous, queue, &song),
               move |result| {
-                let mut state = model.borrow_mut();
+                let mut state = display.model.borrow_mut();
                 if state.playlist_epoch != epoch {
                   return;
                 }
@@ -755,23 +733,22 @@ fn run() -> Result<()> {
                   Err(error) => state.playlist_error = Some(error),
                 }
                 drop(state);
-                redraw();
-                watch_playlist(model, redraw, socket, epoch, 15);
+                display.refresh();
+                watch_playlist(display, socket, epoch, 15);
               },
             );
           }
           Action::HideBar(generation) => {
-            let model = model.clone();
-            let redraw = redraw.clone();
+            let display = display.clone();
             glib::timeout_add_local_once(Duration::from_millis(90), move || {
-              let mut state = model.borrow_mut();
+              let mut state = display.model.borrow_mut();
               if state.pointer_generation == generation
                 && state.panel == Panel::None
                 && !state.bar_grabbed
               {
                 state.bar_visible = false;
                 drop(state);
-                redraw();
+                display.refresh();
               }
             });
           }
@@ -781,7 +758,7 @@ fn run() -> Result<()> {
           Action::ClearNotifications(section) => services.clear_notifications(section),
           Action::Invoke(id, action) => {
             services.invoke(id, &action);
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.panel == Panel::History {
               state.dismiss_bar();
             }
@@ -791,7 +768,7 @@ fn run() -> Result<()> {
           Action::Calendar(start) => calendar.fetch(start),
         }
       }
-      display_events.draw(false);
+      display.draw(false);
       ControlFlow::Continue
     },
   );
@@ -822,15 +799,14 @@ fn run() -> Result<()> {
 
 async fn watch_tracks(
   updates: async_channel::Receiver<media::Track>,
-  model: Rc<RefCell<Model>>,
-  refresh: Rc<dyn Fn()>,
+  display: Rc<Display>,
   router: std::sync::mpsc::Sender<Route>,
   socket: PathBuf,
 ) {
   let mut restore_attempted = false;
   let mut prefetched_song = String::new();
   while let Ok(next) = updates.recv().await {
-    let mut state = model.borrow_mut();
+    let mut state = display.model.borrow_mut();
     if state.track == next {
       continue;
     }
@@ -845,21 +821,20 @@ async fn watch_tracks(
         let queue = next.queue.clone();
         let expected = queue.clone();
         let current = next.id.clone();
-        let model = model.clone();
-        let refresh = refresh.clone();
+        let display = display.clone();
         let socket = socket.clone();
         background(
           move || media::restore_playlist(&queue, &current),
           move |playlist| {
             let Some(playlist) = playlist else { return };
-            let mut state = model.borrow_mut();
+            let mut state = display.model.borrow_mut();
             if state.playlist_epoch == 0 && state.track.has_track() && state.track.queue == expected
             {
               let delay = if playlist.partial { 1 } else { 15 };
               state.set_playlist(Some(playlist));
               drop(state);
-              refresh();
-              watch_playlist(model, refresh, socket, 0, delay);
+              display.refresh();
+              watch_playlist(display, socket, 0, delay);
             }
           },
         );
@@ -904,32 +879,31 @@ async fn watch_tracks(
     }
     drop(state);
     if lyrics {
-      fetch_lyrics(&model, &refresh);
+      fetch_lyrics(&display);
     }
     if art_changed {
-      fetch_art(&model, &refresh);
+      fetch_art(&display);
     }
     if expanded && queue_changed {
-      fetch_small_covers(&model, &refresh);
+      fetch_small_covers(&display);
     }
-    refresh();
+    display.refresh();
   }
 }
 
-fn watch_music_clock(model: &Rc<RefCell<Model>>, display: &Rc<Display>) {
-  if std::mem::replace(&mut model.borrow_mut().music_clock, true) {
+fn watch_music_clock(display: &Rc<Display>) {
+  if std::mem::replace(&mut display.model.borrow_mut().music_clock, true) {
     return;
   }
-  music_clock_tick(model.clone(), display.clone(), None, None);
+  music_clock_tick(display.clone(), None, None);
 }
 
 fn music_clock_tick(
-  model: Rc<RefCell<Model>>,
   display: Rc<Display>,
   last_position: Option<u64>,
   last_lyric: Option<ui::LyricMarker>,
 ) {
-  let mut state = model.borrow_mut();
+  let mut state = display.model.borrow_mut();
   if state.panel != Panel::Music {
     state.music_clock = false;
     return;
@@ -953,29 +927,28 @@ fn music_clock_tick(
   }
   let delay = if playing && lyric.is_some() { 33 } else { 250 };
   glib::timeout_add_local_once(Duration::from_millis(delay), move || {
-    music_clock_tick(model, display, Some(position), lyric);
+    music_clock_tick(display, Some(position), lyric);
   });
 }
 
-fn watch_audio(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  refresh_audio(model, refresh);
-  if std::mem::replace(&mut model.borrow_mut().audio_watching, true) {
+fn watch_audio(display: &Rc<Display>) {
+  refresh_audio(display);
+  if std::mem::replace(&mut display.model.borrow_mut().audio_watching, true) {
     return;
   }
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   glib::timeout_add_local(Duration::from_secs(1), move || {
-    if model.borrow().panel != Panel::Audio {
-      model.borrow_mut().audio_watching = false;
+    if display.model.borrow().panel != Panel::Audio {
+      display.model.borrow_mut().audio_watching = false;
       return ControlFlow::Break;
     }
-    refresh_audio(&model, &refresh);
+    refresh_audio(&display);
     ControlFlow::Continue
   });
 }
 
-fn queue_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, change: AudioChange) {
-  let mut state = model.borrow_mut();
+fn queue_volume(display: &Rc<Display>, change: AudioChange) {
+  let mut state = display.model.borrow_mut();
   state.audio_revision = state.audio_revision.wrapping_add(1);
   if let AudioChange::Slider(target, Some(value)) = change {
     state.apply_volume(target, Some(value), None);
@@ -994,21 +967,21 @@ fn queue_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, change: Audi
     _ => state.audio_requests.push_back(change),
   }
   drop(state);
-  write_volume(model, refresh);
+  write_volume(display);
 }
 
-fn show_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, volume: audio::Volume) {
-  let active = model
+fn show_volume(display: &Rc<Display>, volume: audio::Volume) {
+  let active = display
+    .model
     .borrow_mut()
     .volume_feedback
     .replace((std::time::Instant::now(), volume));
   if active.is_some() {
     return;
   }
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   glib::timeout_add_local(Duration::from_millis(100), move || {
-    let mut state = model.borrow_mut();
+    let mut state = display.model.borrow_mut();
     if state
       .volume_feedback
       .is_some_and(|(started, _)| started.elapsed() < Duration::from_millis(1100))
@@ -1017,13 +990,13 @@ fn show_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, volume: audio
     }
     state.volume_feedback = None;
     drop(state);
-    refresh();
+    display.refresh();
     ControlFlow::Break
   });
 }
 
-fn write_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  let mut state = model.borrow_mut();
+fn write_volume(display: &Rc<Display>) {
+  let mut state = display.model.borrow_mut();
   if state.audio_setting {
     return;
   }
@@ -1045,8 +1018,7 @@ fn write_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
   };
   state.audio_setting = true;
   drop(state);
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   background(
     move || match (target, change) {
       (_, AudioChange::OutputStep(step)) => audio::step_output(step).map(Some),
@@ -1066,9 +1038,9 @@ fn write_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
     },
     move |result| {
       if let (AudioChange::OutputStep(_), Ok(Some(volume))) = (change, &result) {
-        show_volume(&model, &refresh, *volume);
+        show_volume(&display, *volume);
       }
-      let mut state = model.borrow_mut();
+      let mut state = display.model.borrow_mut();
       state.audio_setting = false;
       match result {
         Ok(confirmed) => {
@@ -1077,10 +1049,9 @@ fn write_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
             .audio_requests
             .iter()
             .any(|request| request.target() == target)
+            && (confirmed.is_some() || value.is_none())
           {
-            if confirmed.is_some() || value.is_none() {
-              state.apply_volume(target, value, confirmed);
-            }
+            state.apply_volume(target, value, confirmed);
           }
         }
         Err(error) => state.audio_error = Some(error.to_string()),
@@ -1089,17 +1060,17 @@ fn write_volume(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
       let failed = state.audio_error.is_some();
       drop(state);
       if pending {
-        write_volume(&model, &refresh);
+        write_volume(&display);
       } else if failed {
-        refresh_audio(&model, &refresh);
+        refresh_audio(&display);
       }
-      refresh();
+      display.refresh();
     },
   );
 }
 
-fn refresh_audio(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  let state = model.borrow();
+fn refresh_audio(display: &Rc<Display>) {
+  let state = display.model.borrow();
   let music_mix = state.music_mix;
   let player = state.track.player_pid;
   if state.audio_setting {
@@ -1107,8 +1078,7 @@ fn refresh_audio(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
   }
   let revision = state.audio_revision;
   drop(state);
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   background(
     move || {
       (
@@ -1119,7 +1089,7 @@ fn refresh_audio(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
       )
     },
     move |(output, input, streams, music)| {
-      let mut state = model.borrow_mut();
+      let mut state = display.model.borrow_mut();
       if state.audio_revision != revision || state.track.player_pid != player {
         return;
       }
@@ -1134,7 +1104,7 @@ fn refresh_audio(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
       });
       drop(state);
       if changed || streams_changed || music_changed {
-        refresh();
+        display.refresh();
       }
     },
   );
@@ -1173,6 +1143,10 @@ struct Display {
 }
 
 impl Display {
+  fn refresh(self: &Rc<Self>) {
+    self.draw(true);
+  }
+
   fn draw(self: &Rc<Self>, changed: bool) {
     let result = {
       let mut desktop = self.desktop.borrow_mut();
@@ -1246,9 +1220,7 @@ impl Display {
             })
         };
         if let Some(query) = query {
-          let target = display.clone();
-          let refresh: Rc<dyn Fn()> = Rc::new(move || target.draw(true));
-          search_music(query, &display.model, &refresh);
+          search_music(query, &display);
         }
         display.draw(false);
       });
@@ -1262,15 +1234,15 @@ impl Display {
   }
 }
 
-fn fetch_lyrics(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  let mut state = model.borrow_mut();
+fn fetch_lyrics(display: &Rc<Display>) {
+  let mut state = display.model.borrow_mut();
   let song = state.track.id.clone();
   if song.is_empty() {
     state.lyrics_id.clear();
     state.lyrics = Default::default();
     state.lyrics_status = Some("Play a song to see lyrics".into());
     drop(state);
-    refresh();
+    display.refresh();
     return;
   }
   let with_metadata = state.track.has_lyric_metadata();
@@ -1284,22 +1256,16 @@ fn fetch_lyrics(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
   if state.music_tab == MusicTab::Lyrics {
     state.reset_music_scroll();
   }
+  let title = state.track.title.clone();
+  let artist = state.track.artist.clone();
+  let duration = state.track.duration;
   drop(state);
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   let request = song.clone();
-  let (title, artist, duration) = {
-    let state = model.borrow();
-    (
-      state.track.title.clone(),
-      state.track.artist.clone(),
-      state.track.duration,
-    )
-  };
   media_request(
     move || media::lyrics(&request, &title, &artist, duration),
     move |result| {
-      let mut state = model.borrow_mut();
+      let mut state = display.model.borrow_mut();
       if state.lyrics_id != song || state.lyrics_metadata != with_metadata {
         return;
       }
@@ -1319,13 +1285,13 @@ fn fetch_lyrics(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
         }
       }
       drop(state);
-      refresh();
+      display.refresh();
     },
   );
 }
 
-fn search_music(query: String, model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  let mut state = model.borrow_mut();
+fn search_music(query: String, display: &Rc<Display>) {
+  let mut state = display.model.borrow_mut();
   if query.is_empty() || !state.signed_in || state.search_status.as_deref() == Some("Searching…")
   {
     return;
@@ -1337,13 +1303,12 @@ fn search_music(query: String, model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()
   state.search_status = Some("Searching…".into());
   state.reset_music_scroll();
   drop(state);
-  refresh();
-  let model = model.clone();
-  let refresh = refresh.clone();
+  display.refresh();
+  let display = display.clone();
   media_request(
     move || media::search(&query),
     move |result| {
-      let mut state = model.borrow_mut();
+      let mut state = display.model.borrow_mut();
       if state.search_revision != revision || !state.signed_in {
         return;
       }
@@ -1355,14 +1320,14 @@ fn search_music(query: String, model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()
         Err(_) => state.search_status = Some("Search failed".into()),
       }
       drop(state);
-      fetch_small_covers(&model, &refresh);
-      refresh();
+      fetch_small_covers(&display);
+      display.refresh();
     },
   );
 }
 
-fn fetch_art(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  let mut state = model.borrow_mut();
+fn fetch_art(display: &Rc<Display>) {
+  let mut state = display.model.borrow_mut();
   let url = state.cover_url();
   if !state.signed_in
     || url.is_empty()
@@ -1377,15 +1342,14 @@ fn fetch_art(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
   state.large_cover = Some((url.clone(), None));
   state.cover_accent = None;
   drop(state);
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   background(
     move || {
       let art = media::artwork(&url, 256);
       (url, art)
     },
     move |(url, art)| {
-      let mut state = model.borrow_mut();
+      let mut state = display.model.borrow_mut();
       if let Some((cached, cover)) = &mut state.large_cover
         && *cached == url
         && cover.is_none()
@@ -1394,14 +1358,14 @@ fn fetch_art(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
         *cover = art.and_then(ui::image);
         state.cover_accent = accent;
         drop(state);
-        refresh();
+        display.refresh();
       }
     },
   );
 }
 
-fn fetch_small_covers(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
-  let mut state = model.borrow_mut();
+fn fetch_small_covers(display: &Rc<Display>) {
+  let mut state = display.model.borrow_mut();
   if state.panel != Panel::Music || !state.signed_in {
     return;
   }
@@ -1419,45 +1383,38 @@ fn fetch_small_covers(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>) {
       continue;
     }
     state.small_covers.insert(url.clone(), None);
-    let model = model.clone();
-    let refresh = refresh.clone();
+    let display = display.clone();
     background(
       move || {
         let art = media::artwork(&url, 64);
         (url, art)
       },
       move |(url, art)| {
-        let mut state = model.borrow_mut();
+        let mut state = display.model.borrow_mut();
         if let Some(cover) = state.small_covers.get_mut(&url)
           && cover.is_none()
         {
           *cover = art.and_then(ui::image);
           drop(state);
-          refresh();
+          display.refresh();
         }
       },
     );
   }
 }
 
-fn watch_playlist(
-  model: Rc<RefCell<Model>>,
-  refresh: Rc<dyn Fn()>,
-  socket: PathBuf,
-  epoch: u64,
-  delay: u32,
-) {
+fn watch_playlist(display: Rc<Display>, socket: PathBuf, epoch: u64, delay: u32) {
   glib::timeout_add_seconds_local_once(delay, move || {
-    if model.borrow().playlist_epoch != epoch {
+    if display.model.borrow().playlist_epoch != epoch {
       return;
     }
-    refresh_active(&model, &refresh, &socket);
-    watch_playlist(model, refresh, socket, epoch, 15);
+    refresh_active(&display, &socket);
+    watch_playlist(display, socket, epoch, 15);
   });
 }
 
-fn refresh_active(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, socket: &Path) {
-  let mut state = model.borrow_mut();
+fn refresh_active(display: &Rc<Display>, socket: &Path) {
+  let mut state = display.model.borrow_mut();
   if !state.signed_in || state.playlist_busy || state.playlist_syncing || !state.track.has_track() {
     return;
   }
@@ -1472,12 +1429,11 @@ fn refresh_active(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, socket: &P
   state.playlist_syncing = true;
   drop(state);
   let socket = socket.to_owned();
-  let model = model.clone();
-  let refresh = refresh.clone();
+  let display = display.clone();
   media_request(
     move || media::refresh_playlist(&socket, playlist, queue),
     move |result| {
-      let mut state = model.borrow_mut();
+      let mut state = display.model.borrow_mut();
       if state.playlist_epoch != epoch {
         return;
       }
@@ -1491,7 +1447,7 @@ fn refresh_active(model: &Rc<RefCell<Model>>, refresh: &Rc<dyn Fn()>, socket: &P
         if changed {
           state.set_playlist(Some(playlist));
           drop(state);
-          refresh();
+          display.refresh();
         }
       }
     },
