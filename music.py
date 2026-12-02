@@ -2,26 +2,25 @@ import argparse
 import base64
 import fcntl
 import hashlib
-from http.client import HTTPException
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
-from pathlib import Path
-from queue import Empty, Queue
 import sys
 import tempfile
-from threading import Thread
 import time
 import zlib
+from http.client import HTTPException
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from ytmusicapi import OAuthCredentials, YTMusic
 from ytmusicapi.exceptions import YTMusicServerError
-
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "lintel"
 CLIENT = CONFIG / "youtube-client.json"
@@ -94,14 +93,14 @@ def browser_session(browser, on_closed):
         # Account sign-in runs in a normal browser window. Connect to the dedicated
         # profile only after that window closes, to read the YouTube Music session.
         try:
-            result = subprocess.run(
-                [*command, "--new-window", SIGN_IN_URL], env=environment, timeout=600,
+            subprocess.run(
+                [*command, "--new-window", SIGN_IN_URL], env=environment, timeout=600, check=True,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as error:
             raise SignInError("YouTube Music sign-in timed out.") from error
-        if result.returncode:
-            raise SignInError("The sign-in browser closed unexpectedly.")
+        except subprocess.CalledProcessError as error:
+            raise SignInError("The sign-in browser closed unexpectedly.") from error
         on_closed()
         return read_browser_session(command, environment)
 
@@ -223,8 +222,8 @@ def playlist(item):
     }
 
 
-def library_playlists(client, limit=None):
-    playlists = client.get_library_playlists(limit=limit)
+def library_playlists(client):
+    playlists = client.get_library_playlists(limit=None)
     if not playlists:
         # ytmusicapi also returns an empty list for YouTube's signed-out page.
         try:
@@ -242,8 +241,8 @@ def logout():
         shutil.rmtree(CACHE)
 
 
-def cache_file(playlist_id):
-    return CACHE / hashlib.sha256(playlist_id.encode()).hexdigest()
+def cache_file(directory, item_id):
+    return directory / hashlib.sha256(item_id.encode()).hexdigest()
 
 
 def cached_playlist(path):
@@ -261,13 +260,6 @@ def save_json(path, value):
         saved = Path(temp) / "data.json"
         saved.write_text(json.dumps(value, ensure_ascii=False))
         saved.replace(path)
-
-
-def cache_library(playlists):
-    try:
-        save_json(LIBRARY, playlists)
-    except OSError:
-        pass
 
 
 def song(item):
@@ -296,23 +288,23 @@ def fetch_playlist(yt, playlist_id, first_page=False):
     }
 
 
-def save_playlist(path, reply):
+def save_cache(path, value):
     try:
-        save_json(path, reply)
+        save_json(path, value)
     except OSError:
         pass
 
 
 def remove_song(yt, playlist_id, video_id):
-    path = cache_file(playlist_id)
+    path = cache_file(CACHE, playlist_id)
     cached = cached_playlist(path)
     if cached is not None and remove_entry(yt, playlist_id, video_id, cached):
-        save_playlist(path, cached)
+        save_cache(path, cached)
         return cached
     fresh = fetch_playlist(yt, playlist_id)
     if not remove_entry(yt, playlist_id, video_id, fresh):
         raise PlaylistEditError("The track is missing or this playlist isn’t editable.")
-    save_playlist(path, fresh)
+    save_cache(path, fresh)
     return fresh
 
 
@@ -338,10 +330,14 @@ def remove_entry(yt, playlist_id, video_id, reply):
     return False
 
 
+def fetch_json(request):
+    with urlopen(request, timeout=3) as response:
+        return json.loads(response.read(1_000_000))
+
+
 def kugou_request(method, **params):
     query = urlencode({**params, "ver": 1, "client": "pc"})
-    with urlopen(f"https://lyrics.kugou.com/{method}?{query}", timeout=3) as response:
-        return json.loads(response.read(1_000_000))
+    return fetch_json(f"https://lyrics.kugou.com/{method}?{query}")
 
 
 def parse_krc(content):
@@ -419,8 +415,7 @@ def lrclib_lyrics(title, artist, duration):
 def lrclib_match(title, artist, duration):
     query = urlencode({"track_name": title, "artist_name": artist})
     request = Request("https://lrclib.net/api/search?" + query, headers={"User-Agent": "Lintel"})
-    with urlopen(request, timeout=3) as response:
-        matches = json.loads(response.read(1_000_000))
+    matches = fetch_json(request)
     wanted = artist_names(artist)
     best = None
     instrumental = False
@@ -445,8 +440,7 @@ def lrclib_match(title, artist, duration):
 def netease_request(path, **params):
     url = f"https://music.163.com/api/{path}?{urlencode(params)}"
     request = Request(url, headers={"Referer": "https://music.163.com", "User-Agent": "Lintel"})
-    with urlopen(request, timeout=3) as response:
-        return json.loads(response.read(1_000_000))
+    return fetch_json(request)
 
 
 def netease_lyrics(title, artist, duration):
@@ -533,12 +527,11 @@ def word_lyrics(title, artist, duration):
 
 
 def song_lyrics(yt, args):
-    if args.title is None:
-        lyrics_id = yt.get_watch_playlist(videoId=args.video_id).get("lyrics")
-        return yt.get_lyrics(lyrics_id) if lyrics_id else None
     lyrics_id = yt.get_watch_playlist(videoId=args.video_id).get("lyrics")
     if not lyrics_id:
         return None
+    if args.title is None:
+        return yt.get_lyrics(lyrics_id)
     try:
         reply = yt.get_lyrics(lyrics_id, timestamps=True)
     except (KeyError, YTMusicServerError):
@@ -561,7 +554,7 @@ def handle(yt, args):
     if args.command == "playlist":
         reply = fetch_playlist(yt, args.playlist_id, args.first_page)
         if not args.first_page:
-            save_playlist(cache_file(args.playlist_id), reply)
+            save_cache(cache_file(CACHE, args.playlist_id), reply)
         return reply
     if args.command == "search":
         return [song(item) for item in yt.search(args.query, filter="songs", limit=20)
@@ -575,14 +568,10 @@ def handle(yt, args):
     if status != "STATUS_SUCCEEDED":
         raise PlaylistEditError("YouTube Music rejected the playlist change.")
     try:
-        cache_file(args.playlist_id).unlink(missing_ok=True)
+        cache_file(CACHE, args.playlist_id).unlink(missing_ok=True)
     except OSError:
         pass
     return None
-
-
-def lyric_cache_path(video_id):
-    return LYRIC_CACHE / hashlib.sha256(video_id.encode()).hexdigest()
 
 
 def read_cached_lyrics(path):
@@ -642,14 +631,14 @@ def main():
     try:
         if args.command == "login":
             playlists = login(lambda: print(flush=True) if args.library else None)
-            cache_library(playlists)
+            save_cache(LIBRARY, playlists)
             if args.library:
                 print(json.dumps(playlists, ensure_ascii=False))
         else:
             lyric_path = None
             timed = None
             if args.command == "lyrics" and args.title and args.artist and args.duration > 0:
-                lyric_path = lyric_cache_path(args.video_id)
+                lyric_path = cache_file(LYRIC_CACHE, args.video_id)
                 cached = read_cached_lyrics(lyric_path)
                 if cached is not None:
                     print(json.dumps(cached["result"], ensure_ascii=False))
@@ -660,7 +649,7 @@ def main():
                     print(json.dumps(timed, ensure_ascii=False))
                     return 0
             if args.command == "playlist" and args.prefer_cache:
-                cached = cached_playlist(cache_file(args.playlist_id))
+                cached = cached_playlist(cache_file(CACHE, args.playlist_id))
                 if cached is not None:
                     print(json.dumps(cached, ensure_ascii=False))
                     return 0
@@ -677,7 +666,7 @@ def main():
                 if args.command == "lyrics" and not result:
                     result = timed
                 if args.command == "library":
-                    cache_library(result)
+                    save_cache(LIBRARY, result)
                 if SESSION.is_file():
                     headers = json.loads(SESSION.read_text())
                     visitor = client.base_headers.get("X-Goog-Visitor-Id")
@@ -703,7 +692,7 @@ def main():
     except FileNotFoundError:
         print("Could not start the sign-in browser.", file=sys.stderr)
         return 1
-    except Exception:
+    except Exception:  # noqa: BLE001 - third-party failures share this CLI error
         print("YouTube Music request failed. Check your connection or sign in again.", file=sys.stderr)
         return 1
     return 0
