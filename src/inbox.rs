@@ -1,12 +1,98 @@
 //! Helpers shared by the GitHub and Gmail inboxes that Lintel mirrors.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::media::Art;
+use crate::services::Services;
+use crate::ui::{Notice, NoticeSection, image};
+
+pub enum Event {
+  Item {
+    key: String,
+    title: String,
+    body: String,
+    image: Option<Art>,
+    seen: bool,
+    popup: bool,
+    open: Box<dyn Fn() + Send>,
+  },
+  /// Keys still present in the upstream inbox.
+  Inbox(HashSet<String>),
+}
+
+pub fn watch(
+  services: Rc<Services>,
+  prefix: &'static str,
+  source: &'static str,
+  section: NoticeSection,
+  poll: impl FnOnce(&async_channel::Sender<Event>) + Send + 'static,
+) {
+  let (send, receive) = async_channel::bounded(64);
+  spawn(prefix.trim_end_matches(':'), move || poll(&send));
+  gio::glib::MainContext::default().spawn_local(async move {
+    while let Ok(event) = receive.recv().await {
+      match event {
+        Event::Inbox(keys) => services.reconcile_local(prefix, &keys),
+        Event::Item {
+          key,
+          title,
+          body,
+          image: art,
+          seen,
+          popup,
+          open,
+        } => {
+          let notice = Notice {
+            summary: title,
+            body,
+            image: art.and_then(image),
+            seen,
+            source: Some(source.to_owned()),
+            actions: vec![("default".into(), "Open".into())],
+            section,
+            resident: true,
+            mirrored: true,
+            ..Notice::default()
+          };
+          services.notify_local(key, notice, popup, move |_| open());
+        }
+      }
+    }
+  });
+}
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Returns the next poll delay, backing off and logging each distinct error until a success.
+pub fn poll_delay(
+  source: &'static str,
+  interval: Duration,
+) -> impl FnMut(Result<Duration, String>) -> Duration {
+  let mut retry = interval;
+  let mut last_error = String::new();
+  move |result| match result {
+    Ok(delay) => {
+      retry = interval;
+      last_error.clear();
+      delay
+    }
+    Err(error) => {
+      if error != last_error {
+        eprintln!("{source}: {error}");
+        last_error = error;
+      }
+      let delay = retry;
+      retry = (retry * 2).min(Duration::from_secs(15 * 60));
+      delay
+    }
+  }
+}
 
 pub fn spawn(name: &str, task: impl FnOnce() + Send + 'static) {
   if let Err(error) = thread::Builder::new().name(name.into()).spawn(task) {

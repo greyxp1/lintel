@@ -5,17 +5,16 @@ use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
-use gio::glib::{self, MainContext};
+use gio::glib;
 use serde::{Deserialize, Serialize};
 
-use crate::inbox;
+use crate::inbox::{self, Event};
 use crate::picker::vault;
 use crate::services::Services;
 use crate::state;
-use crate::ui::{Notice, NoticeSection};
+use crate::ui::NoticeSection;
 
 const MIN_INTERVAL: u64 = 60;
-const MAX_BACKOFF: u64 = 15 * 60;
 const INBOX: &str = "imaps://imap.gmail.com:993/INBOX";
 const PREFIX: &str = "mail:";
 /// Only the newest unread messages are mirrored so a large backlog cannot flood the history.
@@ -31,83 +30,34 @@ struct State {
   last_uid: u32,
 }
 
-struct Message {
-  uid: u32,
-  subject: String,
-  sender: String,
-  popup: bool,
-}
-
-enum Event {
-  Message(Message),
-  /// Keys of every mirrored message still unread in Gmail.
-  Unread(HashSet<String>),
-}
-
 pub fn watch(services: Rc<Services>, email: String, password_file: Option<PathBuf>) {
-  let (send, receive) = async_channel::bounded::<Event>(64);
-  inbox::spawn("mail", move || {
-    poll(&email, password_file.as_deref(), &send)
-  });
-  MainContext::default().spawn_local(async move {
-    while let Ok(event) = receive.recv().await {
-      let message = match event {
-        Event::Message(message) => message,
-        Event::Unread(keys) => {
-          services.reconcile_local(PREFIX, &keys);
-          continue;
-        }
-      };
-      let notice = Notice {
-        summary: message.subject,
-        body: message.sender,
-        source: Some("mail.google.com".to_owned()),
-        actions: vec![("default".to_owned(), "Open".to_owned())],
-        section: NoticeSection::Email,
-        // Opening Gmail leaves the message unread until it is read there.
-        resident: true,
-        mirrored: true,
-        ..Notice::default()
-      };
-      services.notify_local(
-        format!("{PREFIX}{}", message.uid),
-        notice,
-        message.popup,
-        |_| inbox::open_url("https://mail.google.com/mail/u/0/#inbox"),
-      );
-    }
-  });
+  inbox::watch(
+    services,
+    PREFIX,
+    "mail.google.com",
+    NoticeSection::Email,
+    move |send| {
+      poll(&email, password_file.as_deref(), send);
+    },
+  );
 }
 
 fn poll(email: &str, password_file: Option<&Path>, send: &async_channel::Sender<Event>) {
   let mut state = state::load::<State>("mail.json");
   // Messages already shown in Lintel, whose headers need no new fetch.
   let mut shown = HashSet::<u32>::new();
-  let mut backoff = MIN_INTERVAL;
-  let mut last_error = String::new();
+  let mut poll_delay = inbox::poll_delay("Mail", Duration::from_secs(MIN_INTERVAL));
   loop {
     if password_file.is_none() && !vault::unlocked() {
       thread::sleep(Duration::from_secs(MIN_INTERVAL));
       continue;
     }
     let delay = match sync(email, password_file, &mut state, &mut shown, send) {
-      Ok(true) => {
-        last_error.clear();
-        backoff = MIN_INTERVAL;
-        MIN_INTERVAL
-      }
+      Ok(true) => Ok(Duration::from_secs(MIN_INTERVAL)),
       Ok(false) => return,
-      Err(error) => {
-        if error != last_error {
-          eprintln!("Mail: {error}");
-          last_error = error;
-        }
-        let delay = backoff;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-        delay
-      }
+      Err(error) => Err(error),
     };
-    thread::sleep(Duration::from_secs(delay));
+    thread::sleep(poll_delay(delay));
   }
 }
 
@@ -167,24 +117,27 @@ fn sync(
     let last_uid = state.as_ref().map(|state| state.last_uid);
     for &uid in &missing {
       let (subject, sender) = headers.remove(&uid).unwrap_or_default();
-      let message = Message {
-        uid,
-        subject: if subject.is_empty() {
+      let message = Event::Item {
+        key: format!("{PREFIX}{uid}"),
+        title: if subject.is_empty() {
           "(No subject)".to_owned()
         } else {
           subject.chars().take(256).collect()
         },
-        sender,
+        body: sender,
+        seen: false,
+        image: None,
+        open: Box::new(|| inbox::open_url("https://mail.google.com/mail/u/0/#inbox")),
         popup: last_uid.is_some_and(|last| uid > last),
       };
-      if send.send_blocking(Event::Message(message)).is_err() {
+      if send.send_blocking(message).is_err() {
         return Ok(false);
       }
     }
   }
   *shown = unread.iter().copied().collect();
   let keys = shown.iter().map(|uid| format!("{PREFIX}{uid}")).collect();
-  if send.send_blocking(Event::Unread(keys)).is_err() {
+  if send.send_blocking(Event::Inbox(keys)).is_err() {
     return Ok(false);
   }
   let seeded = state.is_some();
@@ -266,7 +219,7 @@ fn failure(program: &str, stderr: &[u8]) -> String {
 /// response across lines, `UID` can come before or after them and curl may omit the closing line.
 fn parse_fetch(mut output: &[u8]) -> HashMap<u32, (String, String)> {
   let mut messages = HashMap::new();
-  let mut flush = |open: Option<(Option<u32>, Option<(String, String)>)>| {
+  let mut flush = |open| {
     if let Some((Some(uid), Some(fields))) = open {
       messages.insert(uid, fields);
     }
@@ -287,7 +240,7 @@ fn parse_fetch(mut output: &[u8]) -> HashMap<u32, (String, String)> {
     } else if open.is_none() {
       continue;
     }
-    let (uid, fields) = open.get_or_insert_default();
+    let (uid, fields) = open.get_or_insert((None::<u32>, None));
     *uid = uid.or_else(|| word_after(line, "UID")?.parse().ok());
     let size = line
       .strip_suffix('}')

@@ -1,21 +1,20 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::process::{Command, Output};
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
-use gio::glib::{self, MainContext};
+use gio::glib;
 use serde::{Deserialize, Serialize};
 
-use crate::inbox;
+use crate::inbox::{self, Event};
 use crate::media::Art;
 use crate::services::Services;
 use crate::state;
-use crate::ui::{Notice, NoticeSection, image};
+use crate::ui::NoticeSection;
 
 const SEEN_LIMIT: usize = 250;
 const MIN_INTERVAL: u64 = 60;
-const MAX_BACKOFF: u64 = 15 * 60;
 const PREFIX: &str = "github:";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -56,22 +55,6 @@ struct Owner {
   avatar_url: String,
 }
 
-struct Update {
-  id: String,
-  title: String,
-  body: String,
-  links: Links,
-  avatar: Option<Art>,
-  unread: bool,
-  popup: bool,
-}
-
-enum Event {
-  Update(Update),
-  /// Keys of every mirrored thread still unread on GitHub.
-  Inbox(HashSet<String>),
-}
-
 #[derive(Clone)]
 struct Links {
   subject: Subject,
@@ -79,42 +62,7 @@ struct Links {
 }
 
 pub fn watch(services: Rc<Services>) {
-  let (send, receive) = async_channel::bounded::<Event>(64);
-  inbox::spawn("github", move || poll(&send));
-  MainContext::default().spawn_local(async move {
-    while let Ok(event) = receive.recv().await {
-      let update = match event {
-        Event::Update(update) => update,
-        Event::Inbox(keys) => {
-          services.reconcile_local(PREFIX, &keys);
-          continue;
-        }
-      };
-      let notice = Notice {
-        summary: update.title,
-        body: update.body,
-        source: Some("github.com".to_owned()),
-        actions: vec![("default".to_owned(), "Open".to_owned())],
-        image: update.avatar.and_then(image),
-        seen: !update.unread,
-        section: NoticeSection::Github,
-        // The thread stays until it is read or marked done on GitHub.
-        resident: true,
-        mirrored: true,
-        ..Notice::default()
-      };
-      let links = update.links;
-      services.notify_local(
-        format!("{PREFIX}{}", update.id),
-        notice,
-        update.popup,
-        move |_| {
-          let links = links.clone();
-          inbox::spawn("github-open", move || inbox::open_url(&web_url(&links)));
-        },
-      );
-    }
-  });
+  inbox::watch(services, PREFIX, "github.com", NoticeSection::Github, poll);
 }
 
 fn poll(send: &async_channel::Sender<Event>) {
@@ -124,8 +72,7 @@ fn poll(send: &async_channel::Sender<Event>) {
   // sent again.
   let mut shown = HashMap::<String, (String, bool)>::new();
   let mut hydrated = false;
-  let mut backoff = MIN_INTERVAL;
-  let mut last_error = String::new();
+  let mut poll_delay = inbox::poll_delay("GitHub notifications", Duration::from_secs(MIN_INTERVAL));
   loop {
     // The first request is unconditional so a restart hydrates the inbox.
     let cached = state.as_ref().filter(|_| hydrated);
@@ -134,8 +81,6 @@ fn poll(send: &async_channel::Sender<Event>) {
       cached.and_then(|state| state.etag.as_deref()),
     ) {
       Ok(response) => {
-        last_error.clear();
-        backoff = MIN_INTERVAL;
         if let Some(threads) = response.threads {
           hydrated = true;
           let seeded = state.is_some();
@@ -165,7 +110,7 @@ fn poll(send: &async_channel::Sender<Event>) {
               .is_none_or(|seen| *seen < thread.updated_at);
             let popup = seeded && thread.unread && after_cutoff && changed;
             if send
-              .send_blocking(Event::Update(update(thread, popup, &mut avatars)))
+              .send_blocking(update(thread, popup, &mut avatars))
               .is_err()
             {
               return;
@@ -194,19 +139,11 @@ fn poll(send: &async_channel::Sender<Event>) {
           current.etag = response.etag;
           state::save_private("github-notifications.json", current);
         }
-        response.interval.max(MIN_INTERVAL)
+        Ok(Duration::from_secs(response.interval.max(MIN_INTERVAL)))
       }
-      Err(error) => {
-        if error != last_error {
-          eprintln!("GitHub notifications: {error}");
-          last_error = error;
-        }
-        let delay = backoff;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-        delay
-      }
+      Err(error) => Err(error),
     };
-    thread::sleep(Duration::from_secs(delay));
+    thread::sleep(poll_delay(delay));
   }
 }
 
@@ -220,7 +157,7 @@ fn trim(seen: &mut BTreeMap<String, String>) {
   seen.extend(entries);
 }
 
-fn update(thread: &Thread, popup: bool, avatars: &mut HashMap<String, Option<Art>>) -> Update {
+fn update(thread: &Thread, popup: bool, avatars: &mut HashMap<String, Option<Art>>) -> Event {
   let url = &thread.repository.owner.avatar_url;
   if avatars.len() >= 64 && !avatars.contains_key(url) {
     avatars.clear();
@@ -239,16 +176,20 @@ fn update(thread: &Thread, popup: bool, avatars: &mut HashMap<String, Option<Art
     "author" => "your thread".to_owned(),
     reason => reason.replace('_', " "),
   };
-  Update {
-    id: thread.id.clone(),
+  let links = Links {
+    subject: thread.subject.clone(),
+    repository: thread.repository.html_url.clone(),
+  };
+  Event::Item {
+    key: format!("{PREFIX}{}", thread.id),
     title: thread.subject.title.chars().take(256).collect(),
     body: format!("{}: {reason}", thread.repository.full_name),
-    links: Links {
-      subject: thread.subject.clone(),
-      repository: thread.repository.html_url.clone(),
-    },
-    avatar,
-    unread: thread.unread,
+    open: Box::new(move || {
+      let links = links.clone();
+      inbox::spawn("github-open", move || inbox::open_url(&web_url(&links)));
+    }),
+    image: avatar,
+    seen: !thread.unread,
     popup,
   }
 }

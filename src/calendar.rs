@@ -17,7 +17,6 @@ use crate::state;
 use crate::ui::Model;
 
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
-const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const COOLDOWN: Duration = Duration::from_secs(30);
 const TIMEOUT_SECONDS: u32 = 10;
 /// The phone's Sunlith address, resolved through Tailscale MagicDNS.
@@ -162,8 +161,7 @@ fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
   let mut snapshot = None::<Snapshot>;
   let mut next = Instant::now();
   let mut fetched = None::<Instant>;
-  let mut backoff = INTERVAL;
-  let mut last_error = String::new();
+  let mut poll_delay = inbox::poll_delay("Sunlith calendar", INTERVAL);
   loop {
     let request = match requests.recv_timeout(next.saturating_duration_since(Instant::now())) {
       Ok(mut start) => {
@@ -201,21 +199,11 @@ fn poll(requests: &mpsc::Receiver<i32>, send: &async_channel::Sender<Update>) {
           return;
         }
         snapshot = Some(fresh);
-        last_error.clear();
-        backoff = INTERVAL;
-        INTERVAL
+        Ok(INTERVAL)
       }
-      Err(error) => {
-        // The phone is often away, so failures keep the cached events and are logged once.
-        if error != last_error {
-          eprintln!("Sunlith calendar: {error}");
-          last_error = error;
-        }
-        let delay = backoff;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-        delay
-      }
+      Err(error) => Err(error),
     };
+    let delay = poll_delay(delay);
     fetched = Some(Instant::now());
     next = Instant::now() + delay;
   }
