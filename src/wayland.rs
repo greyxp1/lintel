@@ -409,6 +409,14 @@ impl Desktop {
     }
   }
 
+  fn move_pointer(&mut self, x: f64, y: f64) {
+    self.xy = (x, y);
+    self.hover_picker();
+    if self.target == Some(Layer::Popup) && self.model.borrow_mut().hover_popup(Some(self.xy)) {
+      self.actions.push(Action::PopupHover);
+    }
+  }
+
   // Events can still name a surface this client already replaced.
   fn current(&self, surface: &wl_surface::WlSurface) -> Option<Layer> {
     let kind = *surface.data::<Layer>()?;
@@ -558,9 +566,7 @@ impl Desktop {
   }
 
   pub fn redraw(&mut self) -> Result<bool> {
-    if let Some(bar) = &mut self.bar {
-      bar.dirty = true;
-    }
+    invalidate(&mut self.bar);
     for surface in [&mut self.popup, &mut self.picker].into_iter().flatten() {
       surface.dirty = true;
     }
@@ -610,6 +616,9 @@ impl Desktop {
       self.close_backdrop();
     }
     let model = self.model.borrow();
+    let draw = |surface: &mut Surface, kind| {
+      Self::draw(&self.shm, &self.compositor, &self.qh, surface, &model, kind)
+    };
     if let Some(bar) = &mut self.bar {
       let mut commit = false;
       let wanted = (
@@ -634,14 +643,7 @@ impl Desktop {
       if commit {
         bar.surface.commit();
       }
-      Self::draw(
-        &self.shm,
-        &self.compositor,
-        &self.qh,
-        bar,
-        &model,
-        Layer::Bar,
-      )?;
+      draw(bar, Layer::Bar)?;
       // The click that opens a panel has to focus the bar so clicking elsewhere closes it, while
       // focus from clicks that open nothing goes straight back. Niri also focuses on-demand
       // surfaces as they map, so the bar asks for focus only once mapped. While grabbed, the
@@ -665,18 +667,11 @@ impl Desktop {
       (&mut self.picker, Layer::Picker),
     ] {
       if let Some(surface) = surface {
-        Self::draw(&self.shm, &self.compositor, &self.qh, surface, &model, kind)?;
+        draw(surface, kind)?;
       }
     }
     for (&(name, corner), surface) in &mut self.corners {
-      Self::draw(
-        &self.shm,
-        &self.compositor,
-        &self.qh,
-        surface,
-        &model,
-        Layer::Corner(name, corner),
-      )?;
+      draw(surface, Layer::Corner(name, corner))?;
     }
     drop(model);
     self.update_backdrop();
@@ -689,9 +684,7 @@ impl Desktop {
       if self.caret_tick.is_none() {
         self.caret_tick = Some(Instant::now() + CARET_PERIOD);
         model.search_cursor_visible = true;
-        if let Some(bar) = &mut self.bar {
-          bar.dirty = true;
-        }
+        invalidate(&mut self.bar);
       }
     } else {
       if !self.picker_keyboard_focus {
@@ -699,9 +692,7 @@ impl Desktop {
       }
       if self.caret_tick.take().is_some() {
         model.search_cursor_visible = false;
-        if let Some(bar) = &mut self.bar {
-          bar.dirty = true;
-        }
+        invalidate(&mut self.bar);
       }
     }
   }
@@ -818,9 +809,7 @@ impl Desktop {
     self.caret_tick = Some(Instant::now() + CARET_PERIOD);
     drop(model);
     if edited {
-      if let Some(bar) = &mut self.bar {
-        bar.dirty = true;
-      }
+      invalidate(&mut self.bar);
     } else {
       self.repaint_bar(ui::BarRegion::Search);
     }
@@ -1128,6 +1117,12 @@ impl Desktop {
   }
 }
 
+fn invalidate(surface: &mut Option<Surface>) {
+  if let Some(surface) = surface {
+    surface.dirty = true;
+  }
+}
+
 /// Where the picker card sits, centered in a picker surface of `size`.
 fn picker_card(size: (i32, i32), model: &Model) -> (i32, i32, i32, i32) {
   let (width, height) = picker::size(&model.picker);
@@ -1291,9 +1286,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Layer> for Desktop {
         zwlr_layer_surface_v1::Event::Closed => {
           state.close_backdrop();
           state.model.borrow_mut().dismiss_bar();
-          if let Some(bar) = &mut state.bar {
-            bar.dirty = true;
-          }
+          invalidate(&mut state.bar);
         }
         _ => {}
       }
@@ -1579,9 +1572,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
             .music_tab_shortcut((raw - xkb::keysyms::KEY_1) as usize)
           {
             state.actions.push(action);
-            if let Some(bar) = &mut state.bar {
-              bar.dirty = true;
-            }
+            invalidate(&mut state.bar);
           }
         } else if matches!(raw, xkb::keysyms::KEY_Up | xkb::keysyms::KEY_Down) {
           if state
@@ -1590,9 +1581,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
             .scroll_focused_panel(raw == xkb::keysyms::KEY_Down)
           {
             state.actions.push(Action::SmallCovers);
-            if let Some(bar) = &mut state.bar {
-              bar.dirty = true;
-            }
+            invalidate(&mut state.bar);
           }
         } else if let Some(forward) = match raw {
           xkb::keysyms::KEY_Left | xkb::keysyms::KEY_h | xkb::keysyms::KEY_ISO_Left_Tab => {
@@ -1602,13 +1591,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
           _ => None,
         } && state.model.borrow_mut().cycle_history_tab(forward)
         {
-          if let Some(bar) = &mut state.bar {
-            bar.dirty = true;
-          }
+          invalidate(&mut state.bar);
         } else if raw == xkb::keysyms::KEY_Home && state.model.borrow_mut().follow_lyrics() {
-          if let Some(bar) = &mut state.bar {
-            bar.dirty = true;
-          }
+          invalidate(&mut state.bar);
         } else if raw == xkb::keysyms::KEY_space && !state.model.borrow().search_keyboard() {
           if let Some(action) = state.model.borrow().toggle_from_lyrics() {
             state.actions.push(action);
@@ -1618,9 +1603,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
           let mut model = state.model.borrow_mut();
           if let Some(action) = model.activate_search_focus(ctrl) {
             state.actions.push(action);
-            if let Some(bar) = &mut state.bar {
-              bar.dirty = true;
-            }
+            invalidate(&mut state.bar);
           } else if model.search_keyboard()
             && !model.search_has_focus_row()
             && !model.search_query.trim().is_empty()
@@ -1640,10 +1623,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
         key,
         state: WEnum::Value(wl_keyboard::KeyState::Released),
         ..
-      } => {
-        if state.repeated_key.is_some_and(|(held, _)| held == key) {
-          state.repeated_key = None;
-        }
+      } if state.repeated_key.is_some_and(|(held, _)| held == key) => {
+        state.repeated_key = None;
       }
       _ => {}
     }
@@ -1672,21 +1653,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
           cursor.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
         }
         state.target = state.current(&surface);
-        state.xy = (surface_x, surface_y);
-        state.hover_picker();
-        if state.target == Some(Layer::Popup)
-          && state.model.borrow_mut().hover_popup(Some(state.xy))
-        {
-          state.actions.push(Action::PopupHover);
-        }
+        state.move_pointer(surface_x, surface_y);
         if state.target == Some(Layer::Bar) {
           let mut model = state.model.borrow_mut();
           model.pointer_generation = model.pointer_generation.wrapping_add(1);
           model.bar_visible = true;
           model.hover_bar(Some(state.xy));
-          if let Some(bar) = &mut state.bar {
-            bar.dirty = true;
-          }
+          invalidate(&mut state.bar);
         }
       }
       // Leaving a closed surface must not end hover on its replacement.
@@ -1714,13 +1687,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
         surface_y,
         ..
       } => {
-        state.xy = (surface_x, surface_y);
-        state.hover_picker();
-        if state.target == Some(Layer::Popup)
-          && state.model.borrow_mut().hover_popup(Some(state.xy))
-        {
-          state.actions.push(Action::PopupHover);
-        }
+        state.move_pointer(surface_x, surface_y);
         if state.target == Some(Layer::Bar) {
           let mut model = state.model.borrow_mut();
           let mut changed = model.hover_bar(Some(state.xy));
@@ -1753,18 +1720,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
           }
           None => state.model.borrow_mut().picker.close(),
         }
-        if let Some(picker) = &mut state.picker {
-          picker.dirty = true;
-        }
+        invalidate(&mut state.picker);
       }
       Event::Button {
         state: WEnum::Value(wl_pointer::ButtonState::Pressed),
         ..
       } if state.target == Some(Layer::Backdrop) => {
         state.model.borrow_mut().dismiss_bar();
-        if let Some(bar) = &mut state.bar {
-          bar.dirty = true;
-        }
+        invalidate(&mut state.bar);
       }
       Event::Button {
         button,
@@ -1782,9 +1745,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
           Some(action) => state.actions.push(action),
           None => {}
         }
-        if let Some(bar) = &mut state.bar {
-          bar.dirty = true;
-        }
+        invalidate(&mut state.bar);
       }
       Event::Button {
         button: 0x110,
@@ -1812,9 +1773,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
             .actions
             .push(Action::Picker(picker::Command::Previews));
           state.hover_picker();
-          if let Some(picker) = &mut state.picker {
-            picker.dirty = true;
-          }
+          invalidate(&mut state.picker);
         }
       }
       Event::Axis {
@@ -1827,9 +1786,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
         if model.panel == ui::Panel::Music {
           state.actions.push(Action::SmallCovers);
         }
-        if let Some(bar) = &mut state.bar {
-          bar.dirty = true;
-        }
+        invalidate(&mut state.bar);
       }
       _ => {}
     }
