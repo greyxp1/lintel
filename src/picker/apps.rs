@@ -42,15 +42,17 @@ pub fn load(size: i32, known: &HashSet<String>) -> (Vec<App>, Vec<(String, Optio
     );
   }
   apps.sort_by_cached_key(|app| app.name.to_lowercase());
-  let index = Icons::index(&roots);
+  let mut index = None;
   let mut rendered = HashSet::new();
   let icons = apps
     .iter()
-    .filter_map(|app| app.icon.clone())
-    .filter(|icon| !known.contains(icon) && rendered.insert(icon.clone()))
+    .filter_map(|app| app.icon.as_ref())
+    .filter(|icon| !known.contains(*icon) && rendered.insert(*icon))
     .map(|icon| {
-      let art = index.render(&icon, size);
-      (icon, art)
+      let art = index
+        .get_or_insert_with(|| Icons::index(&roots))
+        .render(icon, size);
+      (icon.clone(), art)
     })
     .collect();
   (apps, icons)

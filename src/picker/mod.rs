@@ -238,32 +238,18 @@ impl Picker {
     let Some(view) = &mut self.view else {
       return;
     };
-    let actions;
-    let haystacks: Vec<&Haystack> = match (&view.step, view.mode) {
+    view.matches = match (&view.step, view.mode) {
       (Step::Wipe, _) => Vec::new(),
       (Step::Actions(..), _) => {
-        actions = vault::ACTIONS.map(|(_, name)| Haystack::new([(name, 1, true)]));
-        actions.iter().collect()
+        let actions = vault::ACTIONS.map(|(_, name)| Haystack::new([(name, 1, true)]));
+        ranked(&view.query, actions.iter())
       }
       // Entry names stay hidden until the vault is known to be unlocked.
       (_, Mode::Passwords) if view.status != Status::Ready => Vec::new(),
-      (_, Mode::Apps) => self.apps.iter().map(|app| &app.search).collect(),
-      (_, Mode::Clipboard) => self.clips.iter().map(|clip| &clip.search).collect(),
-      (_, Mode::Passwords) => self.logins.iter().map(|login| &login.search).collect(),
+      (_, Mode::Apps) => ranked(&view.query, self.apps.iter().map(|app| &app.search)),
+      (_, Mode::Clipboard) => ranked(&view.query, self.clips.iter().map(|clip| &clip.search)),
+      (_, Mode::Passwords) => ranked(&view.query, self.logins.iter().map(|login| &login.search)),
     };
-    let tokens: Vec<String> = view
-      .query
-      .to_lowercase()
-      .split_whitespace()
-      .map(str::to_owned)
-      .collect();
-    let mut scored: Vec<(i32, usize)> = haystacks
-      .into_iter()
-      .enumerate()
-      .filter_map(|(index, haystack)| Some((haystack.score(&tokens)?, index)))
-      .collect();
-    scored.sort_by_key(|&(score, index)| (std::cmp::Reverse(score), index));
-    view.matches = scored.into_iter().map(|(_, index)| index).collect();
     view.hover = None;
     if keep {
       let selected = view.selected as isize;
@@ -472,7 +458,7 @@ impl Haystack {
   }
 
   /// Every token must match some field. Exact, prefix and word matches rank first.
-  fn score(&self, tokens: &[String]) -> Option<i32> {
+  fn score(&self, tokens: &[&str]) -> Option<i32> {
     tokens
       .iter()
       .map(|token| {
@@ -484,6 +470,20 @@ impl Haystack {
       })
       .sum()
   }
+}
+
+fn ranked<'a>(query: &str, items: impl ExactSizeIterator<Item = &'a Haystack>) -> Vec<usize> {
+  let query = query.to_lowercase();
+  let tokens: Vec<_> = query.split_whitespace().collect();
+  if tokens.is_empty() {
+    return (0..items.len()).collect();
+  }
+  let mut scored: Vec<_> = items
+    .enumerate()
+    .filter_map(|(index, item)| Some((std::cmp::Reverse(item.score(&tokens)?), index)))
+    .collect();
+  scored.sort_unstable();
+  scored.into_iter().map(|(_, index)| index).collect()
 }
 
 fn field_score(token: &str, text: &str, fuzzy: bool) -> Option<i32> {
@@ -498,33 +498,37 @@ fn field_score(token: &str, text: &str, fuzzy: bool) -> Option<i32> {
       () if word => 1000,
       () => 0,
     };
-    return Some(1000 + bonus - (position as i32).min(500));
+    return Some(1000 + bonus - position.min(500) as i32);
   }
   if !fuzzy {
     return None;
   }
-  let wanted: Vec<char> = token.chars().collect();
-  let (mut matched, mut score, mut first, mut last) = (0, 0, None, 0);
+  let mut wanted = token.chars();
+  let mut next = wanted.next()?;
+  let (mut matched, mut score, mut first, mut last) = (0, 0, 0, 0);
   let mut previous = None;
   for (index, character) in text.chars().enumerate() {
-    if wanted.get(matched) == Some(&character) {
+    if character == next {
       score += 10;
-      if previous.is_none_or(|previous: char| !previous.is_alphanumeric()) {
+      if previous.is_none_or(|c: char| !c.is_alphanumeric()) {
         score += 15;
       }
-      if matched > 0 && last + 1 == index {
+      if matched == 0 {
+        first = index;
+      } else if last + 1 == index {
         score += 20;
       }
-      first.get_or_insert(index);
-      last = index;
       matched += 1;
+      let Some(letter) = wanted.next() else {
+        let span = index - first;
+        return (span < matched * 3 + 2).then(|| score - (span + 1 - matched) as i32);
+      };
+      next = letter;
+      last = index;
     }
     previous = Some(character);
   }
-  let span = last - first?;
-  // Letters scattered across a long field are rarely what was meant.
-  (matched == wanted.len() && span < wanted.len() * 3 + 2)
-    .then(|| score - (span + 1 - wanted.len()) as i32)
+  None
 }
 
 fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
