@@ -216,12 +216,38 @@ fn set_target(target: &str, value: Option<u8>) -> io::Result<Volume> {
   get_target(target)
 }
 
-fn saved_music() -> std::sync::MutexGuard<'static, [Option<Volume>; 2]> {
-  static LEVELS: OnceLock<Mutex<[Option<Volume>; 2]>> = OnceLock::new();
+struct SavedMusic {
+  levels: [Option<Volume>; 2],
+  unsaved: bool,
+}
+
+impl SavedMusic {
+  fn set(&mut self, channel: MusicChannel, volume: Volume) {
+    let level = &mut self.levels[channel as usize];
+    if *level != Some(volume) {
+      *level = Some(volume);
+      self.unsaved = true;
+    }
+  }
+
+  fn save(&mut self) -> io::Result<()> {
+    if self.unsaved {
+      state::write("music-levels.json", &self.levels)?;
+      self.unsaved = false;
+    }
+    Ok(())
+  }
+}
+
+fn saved_music() -> std::sync::MutexGuard<'static, SavedMusic> {
+  static LEVELS: OnceLock<Mutex<SavedMusic>> = OnceLock::new();
   LEVELS
     .get_or_init(|| {
       let levels = state::load("music-levels.json").unwrap_or_default();
-      Mutex::new(levels)
+      Mutex::new(SavedMusic {
+        levels,
+        unsaved: false,
+      })
     })
     .lock()
     .unwrap()
@@ -230,10 +256,8 @@ fn saved_music() -> std::sync::MutexGuard<'static, [Option<Volume>; 2]> {
 pub fn set_music(channel: MusicChannel, node: u64, value: Option<u8>) -> io::Result<Volume> {
   let mut saved = saved_music();
   let volume = set_target(&node.to_string(), value)?;
-  if saved[channel as usize] != Some(volume) {
-    saved[channel as usize] = Some(volume);
-    state::write("music-levels.json", &*saved)?;
-  }
+  saved.set(channel, volume);
+  saved.save()?;
   Ok(volume)
 }
 
@@ -242,7 +266,6 @@ pub fn music_levels() -> [Option<(u64, Volume)>; 2] {
   let Ok(objects) = graph() else {
     return [None; 2];
   };
-  let old = *saved;
   let levels = MusicChannel::ALL.map(|channel| {
     let object = find_node(&objects, channel.node())?;
     let node = id(object)?;
@@ -257,7 +280,7 @@ pub fn music_levels() -> [Option<(u64, Volume)>; 2] {
       percent: (gain.cbrt() * 100.0).round() as u8,
       muted: props["mute"].as_bool().unwrap_or(false),
     };
-    if let Some(wanted) = saved[channel as usize] {
+    if let Some(wanted) = saved.levels[channel as usize] {
       let target = node.to_string();
       if wanted.percent != volume.percent
         && let Ok(updated) = set_target(&target, Some(wanted.percent))
@@ -273,13 +296,11 @@ pub fn music_levels() -> [Option<(u64, Volume)>; 2] {
         volume.muted = wanted.muted;
       }
     } else {
-      saved[channel as usize] = Some(volume);
+      saved.set(channel, volume);
     }
     Some((node, volume))
   });
-  if old != *saved
-    && let Err(error) = state::write("music-levels.json", &*saved)
-  {
+  if let Err(error) = saved.save() {
     eprintln!("Saving music levels: {error}");
   }
   levels
@@ -320,7 +341,7 @@ pub fn route_worker() -> (
   thread::JoinHandle<()>,
 ) {
   let (send, receive) = mpsc::channel();
-  let (report, updates) = async_channel::bounded(8);
+  let (report, updates) = async_channel::bounded(1);
   let worker = thread::spawn(move || {
     let mut links = Vec::new();
     let mut active = None;
@@ -340,7 +361,7 @@ pub fn route_worker() -> (
           retry = 0;
           active = None;
           links.clear();
-          let _ = report.try_send(RouteStatus {
+          let _ = report.force_send(RouteStatus {
             enabled: false,
             revision,
             error: None,
@@ -358,7 +379,7 @@ pub fn route_worker() -> (
       if let Some(revision) = active {
         match sync_links(&mut links) {
           Ok(true) => {
-            let _ = report.try_send(RouteStatus {
+            let _ = report.force_send(RouteStatus {
               enabled: true,
               revision,
               error: None,
@@ -370,7 +391,7 @@ pub fn route_worker() -> (
             links.clear();
             active = None;
             retry = 0;
-            let _ = report.try_send(RouteStatus {
+            let _ = report.force_send(RouteStatus {
               enabled: false,
               revision,
               error: Some("Music microphone ports did not connect".into()),
@@ -378,7 +399,7 @@ pub fn route_worker() -> (
           }
           Err(error) => {
             links.clear();
-            let _ = report.try_send(RouteStatus {
+            let _ = report.force_send(RouteStatus {
               enabled: false,
               revision,
               error: Some(error.to_string()),
