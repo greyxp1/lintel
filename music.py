@@ -19,8 +19,6 @@ from threading import Thread
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from ytmusicapi import OAuthCredentials, YTMusic
-from ytmusicapi.exceptions import YTMusicServerError
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "lintel"
 CLIENT = CONFIG / "youtube-client.json"
@@ -53,6 +51,8 @@ def signed_in():
 
 
 def connect_library():
+    from ytmusicapi import OAuthCredentials, YTMusic
+
     if SESSION.is_file():
         return YTMusic(str(SESSION))
     data = json.loads(CLIENT.read_text())
@@ -196,6 +196,8 @@ def wait_for_session(browser, process):
 
 
 def login(on_closed):
+    from ytmusicapi import YTMusic
+
     browser = os.getenv("LINTEL_LOGIN_BROWSER") or next(
         (path for name in ("chromium", "google-chrome", "helium") if (path := shutil.which(name))),
         None,
@@ -315,6 +317,8 @@ def remove_song(yt, playlist_id, video_id):
 
 
 def remove_entry(yt, playlist_id, video_id, reply):
+    from ytmusicapi.exceptions import YTMusicServerError
+
     songs = reply["Songs"]
     for index, entry in enumerate(songs):
         if entry["ID"] != video_id or not entry.get("SetVideoId"):
@@ -533,6 +537,8 @@ def word_lyrics(title, artist, duration):
 
 
 def song_lyrics(yt, args):
+    from ytmusicapi.exceptions import YTMusicServerError
+
     lyrics_id = yt.get_watch_playlist(videoId=args.video_id).get("lyrics")
     if not lyrics_id:
         return None
