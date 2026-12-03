@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -28,6 +27,8 @@ struct State {
   uid_validity: u32,
   /// The highest unread UID seen so far, above which new mail pops up.
   last_uid: u32,
+  #[serde(skip)]
+  unsaved: bool,
 }
 
 pub fn watch(services: Rc<Services>, email: String, password_file: Option<PathBuf>) {
@@ -88,13 +89,17 @@ fn sync(
     *state = None;
     shown.clear();
   }
-  let mut unread: Vec<u32> = search
+  let search = search
     .lines()
-    .filter_map(|line| line.strip_prefix("* SEARCH"))
-    .flat_map(str::split_whitespace)
-    .filter_map(|uid| uid.parse().ok())
-    .collect();
+    .find_map(|line| line.strip_prefix("* SEARCH"))
+    .ok_or("missing SEARCH response")?;
+  let mut unread: Vec<u32> = search
+    .split_whitespace()
+    .map(str::parse)
+    .collect::<Result<_, _>>()
+    .map_err(|_| "invalid SEARCH response")?;
   unread.sort_unstable();
+  unread.dedup();
   let newest = unread.last().copied().unwrap_or_default();
   let unread = &unread[unread.len().saturating_sub(WINDOW)..];
   let missing: Vec<u32> = unread
@@ -115,8 +120,11 @@ fn sync(
     let output = curl(&config)?;
     let mut headers = parse_fetch(&output);
     let last_uid = state.as_ref().map(|state| state.last_uid);
+    if missing.iter().any(|uid| !headers.contains_key(uid)) {
+      return Err("incomplete FETCH response".into());
+    }
     for &uid in &missing {
-      let (subject, sender) = headers.remove(&uid).unwrap_or_default();
+      let (subject, sender) = headers.remove(&uid).unwrap();
       let message = Event::Item {
         key: format!("{PREFIX}{uid}"),
         title: if subject.is_empty() {
@@ -140,15 +148,15 @@ fn sync(
   if send.send_blocking(Event::Inbox(keys)).is_err() {
     return Ok(false);
   }
-  let seeded = state.is_some();
   let current = state.get_or_insert_with(|| State {
     account: email.to_owned(),
     uid_validity,
     last_uid: 0,
+    unsaved: true,
   });
-  if !seeded || newest > current.last_uid {
+  if current.unsaved || newest > current.last_uid {
     current.last_uid = current.last_uid.max(newest);
-    state::save_private("mail.json", current);
+    current.unsaved = !state::save_private("mail.json", current);
   }
   Ok(true)
 }
@@ -159,15 +167,18 @@ fn login(email: &str, password_file: Option<&Path>) -> Result<String, String> {
     Some(path) => std::fs::read_to_string(path)
       .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
     None => {
-      let mut command = Command::new("rbw");
-      command.args([
-        "get",
-        "--field",
-        "App Password",
-        "accounts.google.com",
-        email,
-      ]);
-      let output = inbox::run(command, None)?;
+      let output = inbox::run(
+        "rbw",
+        &[
+          "get",
+          "--field",
+          "App Password",
+          "accounts.google.com",
+          email,
+        ],
+        &[],
+        None,
+      )?;
       String::from_utf8_lossy(&crate::process::stdout("rbw", output)?).into_owned()
     }
   };
@@ -194,9 +205,12 @@ fn quote(value: &str) -> String {
 }
 
 fn curl(config: &str) -> Result<Vec<u8>, String> {
-  let mut command = Command::new("curl");
-  command.args(["--silent", "--show-error", "--config", "-"]);
-  let output = inbox::run(command, Some(config.as_bytes()))?;
+  let output = inbox::run(
+    "curl",
+    &["--silent", "--show-error", "--config", "-"],
+    &[],
+    Some(config.as_bytes()),
+  )?;
   crate::process::stdout("curl", output)
 }
 
@@ -232,8 +246,10 @@ fn parse_fetch(mut output: &[u8]) -> HashMap<u32, (String, String)> {
       .and_then(|line| line.rsplit_once('{'))
       .and_then(|(_, size)| size.parse::<usize>().ok());
     if let Some(size) = size {
-      let literal = &output[..size.min(output.len())];
-      output = &output[literal.len()..];
+      let Some((literal, rest)) = output.split_at_checked(size) else {
+        break;
+      };
+      output = rest;
       *fields = Some(headers(&String::from_utf8_lossy(literal)));
     } else if !start {
       flush(open.take());
@@ -346,6 +362,9 @@ fn encoded_word(text: &str) -> Option<(String, usize)> {
           b'_' => bytes.push(b' '),
           b'=' => {
             let hex = [input.next()?, input.next()?];
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+              return None;
+            }
             bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
           }
           byte => bytes.push(byte),

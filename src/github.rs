@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -82,7 +82,6 @@ fn poll(send: &async_channel::Sender<Event>) {
     ) {
       Ok(response) => {
         if let Some(threads) = response.threads {
-          hydrated = true;
           let seeded = state.is_some();
           let current = state.get_or_insert_default();
           if !seeded {
@@ -137,7 +136,7 @@ fn poll(send: &async_channel::Sender<Event>) {
           trim(&mut current.seen);
           current.last_modified = response.last_modified;
           current.etag = response.etag;
-          state::save_private("github-notifications.json", current);
+          hydrated = state::save_private("github-notifications.json", current);
         }
         Ok(Duration::from_secs(response.interval.max(MIN_INTERVAL)))
       }
@@ -267,12 +266,12 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
 }
 
 fn gh(args: &[&str]) -> Result<Output, String> {
-  let mut command = Command::new("gh");
-  command
-    .args(args)
-    .env("GH_PROMPT_DISABLED", "1")
-    .env("GH_NO_UPDATE_NOTIFIER", "1");
-  inbox::run(command, None)
+  inbox::run(
+    "gh",
+    args,
+    &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")],
+    None,
+  )
 }
 
 fn web_url(links: &Links) -> String {

@@ -30,11 +30,13 @@ pub fn write(name: &str, value: &impl Serialize) -> io::Result<()> {
 }
 
 /// Inbox snapshots may replace older files with more permissive modes.
-pub fn save_private(name: &str, value: &impl Serialize) {
+pub fn save_private(name: &str, value: &impl Serialize) -> bool {
   let path = path(name);
   if let Err(error) = write(name, value)
     .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)))
   {
     eprintln!("Save {}: {error}", path.display());
+    return false;
   }
+  true
 }

@@ -1,7 +1,10 @@
 //! Helpers shared by the GitHub and Gmail inboxes that Lintel mirrors.
 
 use std::collections::HashSet;
-use std::process::{Command, Output, Stdio};
+use std::ffi::OsStr;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus, Output, Stdio};
+
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
@@ -99,21 +102,59 @@ pub fn spawn(name: &str, task: impl FnOnce() + Send + 'static) {
   }
 }
 
-/// Runs `command` with optional stdin, killing it when it outlives the timeout.
-pub fn run(command: Command, input: Option<&[u8]>) -> Result<Output, String> {
-  let program = command.get_program().to_string_lossy().into_owned();
-  let child =
-    crate::process::piped(command, input).map_err(|error| format!("{program}: {error}"))?;
-  let pid = rustix::process::Pid::from_child(&child);
-  let (send, receive) = mpsc::channel();
-  thread::spawn(move || send.send(child.wait_with_output()));
-  let result = receive.recv_timeout(COMMAND_TIMEOUT).or_else(|_| {
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-    receive.recv()
+/// Cancels pipe I/O as well as the child when a command times out.
+pub fn run(
+  program: &str,
+  args: &[&str],
+  env: &[(&str, &str)],
+  input: Option<&[u8]>,
+) -> Result<Output, String> {
+  use gio::SubprocessFlags as Flags;
+  use gio::prelude::CancellableExt;
+  let mut flags = Flags::STDOUT_PIPE | Flags::STDERR_PIPE;
+  if input.is_some() {
+    flags |= Flags::STDIN_PIPE;
+  }
+  let launcher = gio::SubprocessLauncher::new(flags);
+  for &(key, value) in env {
+    launcher.setenv(key, value, true);
+  }
+  let argv: Vec<_> = std::iter::once(program)
+    .chain(args.iter().copied())
+    .map(OsStr::new)
+    .collect();
+  let child = launcher
+    .spawn(&argv)
+    .map_err(|error| format!("{program}: {error}"))?;
+  let cancel = gio::Cancellable::new();
+  let output = thread::scope(|scope| {
+    let (done, wait) = mpsc::channel::<()>();
+    let cancel = &cancel;
+    scope.spawn(move || {
+      if matches!(
+        wait.recv_timeout(COMMAND_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+      ) {
+        cancel.cancel();
+      }
+    });
+    let output = child.communicate(input.map(gio::glib::Bytes::from).as_ref(), Some(cancel));
+    drop(done);
+    output
   });
-  result
-    .map_err(|_| format!("{program} did not finish"))?
-    .map_err(|error| format!("{program}: {error}"))
+  let (stdout, stderr) = output.map_err(|error| {
+    child.force_exit();
+    if cancel.is_cancelled() {
+      format!("{program} timed out")
+    } else {
+      format!("{program}: {error}")
+    }
+  })?;
+  Ok(Output {
+    status: ExitStatus::from_raw(child.status()),
+    stdout: stdout.map_or_else(Vec::new, |bytes| bytes.to_vec()),
+    stderr: stderr.map_or_else(Vec::new, |bytes| bytes.to_vec()),
+  })
 }
 
 pub fn open_url(url: &str) {
