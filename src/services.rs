@@ -499,7 +499,10 @@ impl Services {
   ) -> u32 {
     let mut model = self.model.borrow_mut();
     let id = replace.unwrap_or_else(|| {
-      let id = self.next_id.get().wrapping_add(1).max(1);
+      let mut id = self.next_id.get().wrapping_add(1).max(1);
+      while model.notices.iter().any(|notice| notice.id == id) {
+        id = id.wrapping_add(1).max(1);
+      }
       self.next_id.set(id);
       id
     });

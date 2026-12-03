@@ -229,7 +229,7 @@ fn entry(event: &Event) -> Option<Entry> {
   let (first, last, times, minutes, order) = match event.span {
     Span::Days(start, end) => (
       start,
-      (end - 1).max(start),
+      end.saturating_sub(1).max(start),
       None,
       (0, DAY_MINUTES),
       i64::from(start),
@@ -240,7 +240,7 @@ fn entry(event: &Event) -> Option<Entry> {
       let minute = |time: &DateTime| time.hour() * 60 + time.minute();
       let (begin, finish) = (local(start)?, local(end.max(start))?);
       // The end is exclusive, so an event ending at midnight stays on the previous day.
-      let last = local_day(&local((end - 1).max(start))?)?;
+      let last = local_day(&local(end.saturating_sub(1).max(start))?)?;
       let end_minute = if local_day(&finish)? > last {
         DAY_MINUTES
       } else {
