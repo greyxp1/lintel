@@ -198,19 +198,21 @@ pub fn perform(action: Action, id: &str, unmapped: &Receiver<()>) -> Result<(), 
   };
   let write = |text: &str| run("wtype", &["-"], Some(text.as_bytes())).map(drop);
   let settle = || {
-    let _ = unmapped.recv_timeout(UNMAP_TIMEOUT);
+    unmapped
+      .recv_timeout(UNMAP_TIMEOUT)
+      .map_err(|_| "The picker did not close in time".to_owned())
   };
   match action {
     Action::Login => {
       let (user, password) = (field(true)?, field(false)?);
-      settle();
+      settle()?;
       write(&user)?;
       run("wtype", &["-k", "Tab"], None)?;
       write(&password)
     }
     Action::Password | Action::Username => {
       let value = field(matches!(action, Action::Username))?;
-      settle();
+      settle()?;
       write(&value)
     }
     Action::Code => copy(&run("rbw", &["code", id], None)?, true),

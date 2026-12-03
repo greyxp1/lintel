@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsString, c_char, c_void};
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,7 +33,13 @@ pub fn load(size: i32, known: &HashSet<String>) -> (Vec<App>, Vec<(String, Optio
   let mut seen = HashSet::new();
   let mut apps = Vec::new();
   for root in &roots {
-    scan(&root.join("applications"), "", &mut seen, &mut apps);
+    scan(
+      &root.join("applications"),
+      "",
+      &mut Vec::new(),
+      &mut seen,
+      &mut apps,
+    );
   }
   apps.sort_by_cached_key(|app| app.name.to_lowercase());
   let index = Icons::index(&roots);
@@ -50,10 +57,22 @@ pub fn load(size: i32, known: &HashSet<String>) -> (Vec<App>, Vec<(String, Optio
 }
 
 // Earlier data directories shadow later ones by desktop ID, including hidden entries.
-fn scan(dir: &Path, prefix: &str, seen: &mut HashSet<String>, apps: &mut Vec<App>) {
+fn scan(
+  dir: &Path,
+  prefix: &str,
+  ancestors: &mut Vec<(u64, u64)>,
+  seen: &mut HashSet<String>,
+  apps: &mut Vec<App>,
+) {
   let Ok(entries) = std::fs::read_dir(dir) else {
     return;
   };
+  let Ok(meta) = dir.metadata() else { return };
+  let identity = (meta.dev(), meta.ino());
+  if ancestors.contains(&identity) {
+    return;
+  }
+  ancestors.push(identity);
   let mut entries: Vec<_> = entries.flatten().collect();
   entries.sort_by_key(std::fs::DirEntry::file_name);
   for entry in entries {
@@ -62,7 +81,7 @@ fn scan(dir: &Path, prefix: &str, seen: &mut HashSet<String>, apps: &mut Vec<App
     };
     let path = entry.path();
     if path.is_dir() {
-      scan(&path, &format!("{prefix}{name}-"), seen, apps);
+      scan(&path, &format!("{prefix}{name}-"), ancestors, seen, apps);
       continue;
     }
     if !name.ends_with(".desktop") || !seen.insert(format!("{prefix}{name}")) {
@@ -103,6 +122,7 @@ fn scan(dir: &Path, prefix: &str, seen: &mut HashSet<String>, apps: &mut Vec<App
       search,
     });
   }
+  ancestors.pop();
 }
 
 /// Icons from the hicolor theme and pixmaps, keyed by icon name.
@@ -135,7 +155,8 @@ impl Icons {
           .split_once('x')
           .and_then(|(width, _)| width.parse::<i32>().ok())
           .zip(factor.parse::<i32>().ok())
-          .map(|(size, factor)| size * factor);
+          .and_then(|(size, factor)| size.checked_mul(factor))
+          .filter(|&pixels| pixels > 0);
         for context in read_dirs(&sized) {
           add(&context, pixels.or(Some(0)));
         }
@@ -161,7 +182,7 @@ impl Icons {
         match pixels {
           Some(pixels) if !vector && *pixels == size => 0,
           Some(_) if vector => 1,
-          Some(pixels) if *pixels > size => 2 + pixels - size,
+          Some(pixels) if *pixels > size => 2 + (pixels - size),
           Some(pixels) => 10_000 + size - pixels,
           None => 20_000,
         }

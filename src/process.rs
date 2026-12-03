@@ -1,7 +1,7 @@
 use std::io::{self, Write};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
-pub fn piped(mut command: Command, input: Option<&[u8]>) -> io::Result<Child> {
+pub fn output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
   let mut child = command
     .stdin(if input.is_some() {
       Stdio::piped()
@@ -11,12 +11,16 @@ pub fn piped(mut command: Command, input: Option<&[u8]>) -> io::Result<Child> {
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()?;
-  if let Some(input) = input
-    && let Some(mut stdin) = child.stdin.take()
-  {
-    let _ = stdin.write_all(input);
-  }
-  Ok(child)
+  std::thread::scope(|scope| {
+    if let Some(input) = input
+      && let Some(mut stdin) = child.stdin.take()
+    {
+      scope.spawn(move || {
+        let _ = stdin.write_all(input);
+      });
+    }
+    child.wait_with_output()
+  })
 }
 
 pub fn stdout(program: &str, output: Output) -> Result<Vec<u8>, String> {

@@ -106,6 +106,9 @@ pub(super) fn reveal(view: &View, index: isize) -> (usize, usize) {
 }
 
 pub(super) fn row_at(view: &View, x: f64, y: f64) -> Option<usize> {
+  if !view.rows_visible() {
+    return None;
+  }
   let card = card(view);
   let (left, top, width, _) = card.list;
   if !(f64::from(left)..f64::from(left + width)).contains(&x) || y < f64::from(top) {
@@ -486,9 +489,9 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
   }
   let total = view.matches.len();
   if total > visible {
-    let thumb = (list_height * visible as i32 / total as i32).max(24);
+    let thumb = (list_height as usize * visible / total).max(24) as i32;
     let last = last_offset(view).max(1);
-    let top = top + (list_height - thumb) * view.offset as i32 / last as i32;
+    let top = top + ((list_height - thumb) as u64 * view.offset as u64 / last as u64) as i32;
     fill_round(cr, (left + width + 3, top, 3, thumb), 1.5, TEXT, 0.25)?;
   }
   Ok(())

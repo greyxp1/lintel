@@ -111,7 +111,7 @@ fn decode(text: &str) -> String {
   while index < bytes.len() {
     let escape = bytes
       .get(index + 1..index + 3)
-      .filter(|_| bytes[index] == b'%')
+      .filter(|hex| bytes[index] == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
       .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
     if let Some(byte) = escape {
       decoded.push(byte);
@@ -422,14 +422,24 @@ fn ask_lintel(path: &PathBuf, request: &Request) -> io::Result<Option<Secret>> {
   }
   stream.shutdown(std::net::Shutdown::Write)?;
   let mut answer = Secret::new();
-  stream.read_to_end(&mut answer.0)?;
-  Ok(
-    answer
-      .0
-      .pop()
-      .is_some_and(|end| end == b'\n')
-      .then_some(answer),
-  )
+  stream.take(CAPACITY as u64).read_to_end(&mut answer.0)?;
+  if answer.0.is_empty() {
+    return Ok(None);
+  }
+  if answer.0.len() == CAPACITY || !answer.0.ends_with(b"\n") {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "Incomplete pinentry response",
+    ));
+  }
+  answer.0.pop();
+  if answer.0.contains(&b'\n') || answer.0.contains(&b'\r') {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "Multiline pinentry response",
+    ));
+  }
+  Ok(Some(answer))
 }
 
 /// Asks on the terminal and returns the encoded answer, or none on Ctrl-C, Ctrl-D or end of input.

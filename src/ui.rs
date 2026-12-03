@@ -863,9 +863,7 @@ impl Model {
     self.selected_day = None;
     self.week_scroll = default_week_scroll();
     self.confirmation = None;
-    self.seek_preview = None;
-    self.queue_drag = None;
-    self.slider_preview = None;
+    self.cancel_pointer_drag();
   }
 
   pub fn dismiss_bar(&mut self) {
@@ -1592,12 +1590,16 @@ impl Model {
     self.queue_drag = None;
   }
 
-  /// Forget pointer state tied to a bar surface the compositor closed and cancel its hide timers.
-  pub fn bar_closed(&mut self) {
-    self.hover_bar(None);
+  pub fn cancel_pointer_drag(&mut self) {
     self.seek_preview = None;
     self.queue_drag = None;
     self.slider_preview = None;
+  }
+
+  /// Forget pointer state tied to a bar surface the compositor closed and cancel its hide timers.
+  pub fn bar_closed(&mut self) {
+    self.hover_bar(None);
+    self.cancel_pointer_drag();
     self.pointer_generation = self.pointer_generation.wrapping_add(1);
     self.bar_visible = self.panel != Panel::None || self.bar_grabbed;
   }

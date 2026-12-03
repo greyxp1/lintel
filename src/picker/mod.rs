@@ -46,8 +46,6 @@ pub enum Command {
   Previews,
   /// Renders icons and previews again for a new output scale.
   Scale,
-  /// The compositor has processed the picker unmap.
-  Unmapped,
 }
 
 pub struct Key<'a> {
@@ -108,10 +106,24 @@ struct View {
   prompt: Option<Prompt>,
 }
 
+impl View {
+  fn rows_visible(&self) -> bool {
+    self.prompt.is_none() && !matches!(self.status, Status::Failed(_)) && !self.matches.is_empty()
+  }
+
+  fn selected_row(&self) -> Option<usize> {
+    self
+      .rows_visible()
+      .then(|| self.matches.get(self.selected).copied())
+      .flatten()
+  }
+}
+
 #[derive(Default)]
 pub struct Picker {
   view: Option<View>,
   session: u64,
+  unmapped: Option<mpsc::Sender<()>>,
   pub scale: i32,
   apps: Vec<apps::App>,
   apps_loading: bool,
@@ -138,12 +150,25 @@ pub struct Picker {
 }
 
 impl Picker {
+  pub fn pending_unmap(&self) -> Option<u64> {
+    self.unmapped.as_ref().map(|_| self.session)
+  }
+
+  pub fn unmapped(&mut self, session: u64) {
+    if self.session == session
+      && let Some(waiter) = self.unmapped.take()
+    {
+      let _ = waiter.send(());
+    }
+  }
+
   pub fn visible(&self) -> bool {
     self.view.is_some()
   }
 
   pub fn close(&mut self) {
     self.view = None;
+    self.unmapped = None;
     self.session += 1;
   }
 
@@ -156,6 +181,7 @@ impl Picker {
     if mode == Mode::Passwords {
       self.logins.clear();
     }
+    self.unmapped = None;
     self.session += 1;
     self.view = Some(View {
       mode,
@@ -350,10 +376,10 @@ impl Picker {
           query.pop();
         }),
         keysyms::KEY_w if key.ctrl => self.edit(|query| {
-          let end = query.trim_end().len();
-          let start = query[..end]
-            .rfind(char::is_whitespace)
-            .map_or(0, |index| index + 1);
+          let start = query
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_whitespace())
+            .len();
           query.truncate(start);
         }),
         keysyms::KEY_u if key.ctrl => self.edit(String::clear),
@@ -364,7 +390,7 @@ impl Picker {
           true
         }
         _ if key.printable() => self.edit(|query| {
-          if query.len() < 256 {
+          if query.len() + key.text.len() <= 256 {
             query.push_str(key.text);
           }
         }),
@@ -509,11 +535,8 @@ fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, St
 
 fn output(command: Process, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
   let program = command.get_program().to_string_lossy().into_owned();
-  let child = crate::process::piped(command, input)
+  let output = crate::process::output(command, input)
     .map_err(|error| format!("Could not run {program}: {error}"))?;
-  let output = child
-    .wait_with_output()
-    .map_err(|error| error.to_string())?;
   crate::process::stdout(&program, output)
 }
 
@@ -539,8 +562,6 @@ pub struct Controller {
   model: Rc<RefCell<Model>>,
   refresh: Rc<dyn Fn()>,
   services: Rc<Services>,
-  /// Releases a vault action waiting for keyboard focus to leave the picker.
-  unmapped: RefCell<Option<mpsc::Sender<()>>>,
 }
 
 impl Controller {
@@ -549,7 +570,6 @@ impl Controller {
       model,
       refresh,
       services,
-      unmapped: RefCell::default(),
     })
   }
 
@@ -595,11 +615,6 @@ impl Controller {
         self.previews();
         self.favicons();
       }
-      Command::Unmapped => {
-        if let Some(unmapped) = self.unmapped.take() {
-          let _ = unmapped.send(());
-        }
-      }
     }
   }
 
@@ -609,7 +624,7 @@ impl Controller {
     let Some(view) = &mut picker.view else {
       return;
     };
-    let selected = view.matches.get(view.selected).copied();
+    let selected = view.selected_row();
     match (&view.step, view.mode) {
       (Step::Wipe, _) => {
         picker.clips.clear();
@@ -633,9 +648,9 @@ impl Controller {
         };
         let (action, id) = (vault::ACTIONS[index].0, login.id.clone());
         picker.close();
-        drop(model);
         let (unmapped, wait) = mpsc::channel();
-        self.unmapped.replace(Some(unmapped));
+        picker.unmapped = Some(unmapped);
+        drop(model);
         (self.refresh)();
         let controller = self.clone();
         background(
@@ -702,7 +717,7 @@ impl Controller {
       .view
       .as_ref()
       .filter(|view| view.mode == Mode::Clipboard && matches!(view.step, Step::List))
-      .and_then(|view| view.matches.get(view.selected).copied())
+      .and_then(View::selected_row)
     else {
       return;
     };

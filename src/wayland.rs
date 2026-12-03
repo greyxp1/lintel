@@ -377,9 +377,11 @@ impl Desktop {
   }
 
   fn close_picker(&mut self) {
-    if self.picker.take().is_some() {
+    if self.picker.take().is_some()
+      && let Some(session) = self.model.borrow().picker.pending_unmap()
+    {
       // Typing into the focused window waits until the compositor has processed the unmap.
-      self.conn.display().sync(&self.qh, Unmapped);
+      self.conn.display().sync(&self.qh, Unmapped(session));
     }
     self.picker_keyboard_focus = false;
     self.repeated_key = None;
@@ -407,6 +409,24 @@ impl Desktop {
     {
       picker.dirty = true;
     }
+  }
+
+  fn leave_pointer(&mut self) {
+    if self.target == Some(Layer::Bar) {
+      let mut model = self.model.borrow_mut();
+      if model.hover_bar(None)
+        && let Some(bar) = &mut self.bar
+      {
+        bar.dirty = true;
+      }
+      model.pointer_generation = model.pointer_generation.wrapping_add(1);
+      self.actions.push(Action::HideBar(model.pointer_generation));
+    }
+    if self.target == Some(Layer::Popup) && self.model.borrow_mut().hover_popup(None) {
+      self.actions.push(Action::PopupHover);
+    }
+    self.target = None;
+    self.hover_picker();
   }
 
   fn move_pointer(&mut self, x: f64, y: f64) {
@@ -736,7 +756,7 @@ impl Desktop {
     let Some(keyboard) = &self.keyboard_state else {
       return false;
     };
-    let code = xkb::Keycode::new(key + 8);
+    let code = xkb::Keycode::new(key.saturating_add(8));
     let sym = keyboard.key_get_one_sym(code).raw();
     let text = keyboard.key_get_utf8(code);
     let active = |name| keyboard.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
@@ -764,7 +784,7 @@ impl Desktop {
     let Some(keyboard) = &self.keyboard_state else {
       return false;
     };
-    let key = Keycode::new(key + 8);
+    let key = Keycode::new(key.saturating_add(8));
     let mut model = self.model.borrow_mut();
     if !self.bar_keyboard_focus || !model.search_keyboard() {
       return false;
@@ -849,7 +869,13 @@ impl Desktop {
       return Ok(());
     }
     let scale = surface.scale;
-    let (pixel_w, pixel_h) = (width * scale, height * scale);
+    let pixels = |size: i32| {
+      size
+        .checked_mul(scale)
+        .filter(|&n| n > 0)
+        .ok_or("invalid surface dimensions")
+    };
+    let (pixel_w, pixel_h) = (pixels(width)?, pixels(height)?);
     surface
       .backing
       .retain(|b| b.image.width() == pixel_w && b.image.height() == pixel_h);
@@ -874,7 +900,9 @@ impl Desktop {
       Some(index) => index,
       None if surface.backing.len() < 2 => {
         let stride = Format::ARgb32.stride_for_width(pixel_w as u32)?;
-        let bytes = stride * pixel_h;
+        let bytes = stride
+          .checked_mul(pixel_h)
+          .ok_or("surface exceeds the Wayland SHM pool size")?;
         let file = memfd_create(c"lintel", MemfdFlags::CLOEXEC)?;
         ftruncate(&file, bytes as u64)?;
         // Each mapping is written only after the compositor releases its buffer.
@@ -1281,7 +1309,10 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Layer> for Desktop {
           height,
         } => {
           proxy.ack_configure(serial);
-          backdrop.configure = Some((width as i32, height as i32));
+          backdrop.configure = i32::try_from(width)
+            .ok()
+            .zip(i32::try_from(height).ok())
+            .filter(|&(w, h)| w > 0 && h > 0);
         }
         zwlr_layer_surface_v1::Event::Closed => {
           state.close_backdrop();
@@ -1306,9 +1337,13 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Layer> for Desktop {
       } => {
         proxy.ack_configure(serial);
         let (w, h) = surface.requested;
+        let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
+          surface.configure = None;
+          return;
+        };
         let size = (
-          if width == 0 { w } else { width as i32 },
-          if height == 0 { h } else { height as i32 },
+          if width == 0 { w } else { width },
+          if height == 0 { h } else { height },
         );
         if *kind == Layer::Picker {
           // The picker fills the output and centers its card, so its blur moves with the size.
@@ -1381,20 +1416,18 @@ impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
   }
 }
 
-struct Unmapped;
+struct Unmapped(u64);
 
 impl Dispatch<wl_callback::WlCallback, Unmapped> for Desktop {
   fn event(
     state: &mut Self,
     _: &wl_callback::WlCallback,
     _: wl_callback::Event,
-    _: &Unmapped,
+    unmapped: &Unmapped,
     _: &Connection,
     _: &QueueHandle<Self>,
   ) {
-    state
-      .actions
-      .push(Action::Picker(picker::Command::Unmapped));
+    state.model.borrow_mut().picker.unmapped(unmapped.0);
   }
 }
 
@@ -1438,6 +1471,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for Desktop {
       } else if let Some(keyboard) = state.keyboard.take() {
         keyboard.release();
         state.keyboard_state = None;
+        state.keyboard_repeat = None;
+        state.repeated_key = None;
         state.bar_keyboard_focus = false;
         state.backdrop_keyboard_focus = false;
         state.picker_keyboard_focus = false;
@@ -1456,6 +1491,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for Desktop {
           cursor.destroy();
         }
         pointer.release();
+        state.leave_pointer();
+        state.model.borrow_mut().cancel_pointer_drag();
+        invalidate(&mut state.bar);
       }
     }
   }
@@ -1464,13 +1502,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for Desktop {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
   fn event(
     state: &mut Self,
-    _: &wl_keyboard::WlKeyboard,
+    proxy: &wl_keyboard::WlKeyboard,
     event: wl_keyboard::Event,
     _: &(),
     _: &Connection,
     _: &QueueHandle<Self>,
   ) {
     use wl_keyboard::Event;
+    if state.keyboard.as_ref() != Some(proxy) {
+      return;
+    }
     use xkbcommon::xkb;
     match event {
       Event::Keymap {
@@ -1558,7 +1599,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
         let Some(keyboard) = &state.keyboard_state else {
           return;
         };
-        let code = xkb::Keycode::new(key + 8);
+        let code = xkb::Keycode::new(key.saturating_add(8));
         let symbol = keyboard.key_get_one_sym(code);
         let repeatable = keyboard.get_keymap().key_repeats(code);
         let ctrl = keyboard.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
@@ -1634,13 +1675,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
 impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
   fn event(
     state: &mut Self,
-    _: &wl_pointer::WlPointer,
+    proxy: &wl_pointer::WlPointer,
     event: wl_pointer::Event,
     _: &(),
     _: &Connection,
     _: &QueueHandle<Self>,
   ) {
     use wl_pointer::Event;
+    if state.pointer.as_ref() != Some(proxy) {
+      return;
+    }
     match event {
       Event::Enter {
         serial,
@@ -1652,7 +1696,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
         if let Some(cursor) = &state.cursor {
           cursor.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
         }
-        state.target = state.current(&surface);
+        let Some(target) = state.current(&surface) else {
+          return;
+        };
+        state.target = Some(target);
         state.move_pointer(surface_x, surface_y);
         if state.target == Some(Layer::Bar) {
           let mut model = state.model.borrow_mut();
@@ -1664,23 +1711,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
       }
       // Leaving a closed surface must not end hover on its replacement.
       Event::Leave { surface, .. } if state.current(&surface) == state.target => {
-        if state.target == Some(Layer::Bar) {
-          let mut model = state.model.borrow_mut();
-          if model.hover_bar(None)
-            && let Some(bar) = &mut state.bar
-          {
-            bar.dirty = true;
-          }
-          model.pointer_generation = model.pointer_generation.wrapping_add(1);
-          state
-            .actions
-            .push(Action::HideBar(model.pointer_generation));
-        }
-        if state.target == Some(Layer::Popup) && state.model.borrow_mut().hover_popup(None) {
-          state.actions.push(Action::PopupHover);
-        }
-        state.target = None;
-        state.hover_picker();
+        state.leave_pointer();
       }
       Event::Motion {
         surface_x,
