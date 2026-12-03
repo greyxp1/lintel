@@ -43,6 +43,10 @@ impl Mode {
 pub enum Command {
   Activate,
   Delete,
+  /// Inserts the clipboard text into the query.
+  Paste,
+  /// Runs a vault action by its index in `vault::ACTIONS`.
+  Perform(usize),
   Previews,
   /// Renders icons and previews again for a new output scale.
   Scale,
@@ -53,11 +57,20 @@ pub struct Key<'a> {
   pub text: &'a str,
   pub ctrl: bool,
   pub alt: bool,
+  pub shift: bool,
 }
 
 impl Key<'_> {
   fn printable(&self) -> bool {
     !self.ctrl && !self.alt && !self.text.is_empty() && !self.text.chars().any(char::is_control)
+  }
+
+  fn paste(&self) -> bool {
+    match self.sym {
+      keysyms::KEY_v => self.ctrl,
+      keysyms::KEY_Insert => self.shift,
+      _ => false,
+    }
   }
 
   /// The key symbol with `Ctrl+L` and `Ctrl+H` standing in for Enter and Escape.
@@ -95,6 +108,8 @@ struct View {
   mode: Mode,
   initial: String,
   query: String,
+  /// A byte offset into the query.
+  cursor: usize,
   matches: Vec<usize>,
   selected: usize,
   offset: usize,
@@ -107,6 +122,12 @@ struct View {
 }
 
 impl View {
+  /// Replaces the query with the cursor at its end, returning the previous query.
+  fn set_query(&mut self, query: String) -> String {
+    self.cursor = query.len();
+    std::mem::replace(&mut self.query, query)
+  }
+
   fn rows_visible(&self) -> bool {
     self.prompt.is_none() && !matches!(self.status, Status::Failed(_)) && !self.matches.is_empty()
   }
@@ -119,6 +140,14 @@ impl View {
   }
 }
 
+/// The stable identity of a listed item, which survives reloads that reorder the list.
+#[derive(PartialEq)]
+enum Item {
+  App(String),
+  Clip(u64),
+  Login(String),
+}
+
 #[derive(Default)]
 pub struct Picker {
   view: Option<View>,
@@ -128,6 +157,8 @@ pub struct Picker {
   apps: Vec<apps::App>,
   apps_loading: bool,
   apps_stale: bool,
+  /// Read the first time the app picker opens.
+  launches: Option<apps::Launches>,
   icons: HashMap<String, Option<ImageSurface>>,
   icon_size: i32,
   clips: Vec<clipboard::Clip>,
@@ -178,8 +209,10 @@ impl Picker {
       Mode::Clipboard => self.clips_loaded,
       Mode::Passwords => false,
     };
-    if mode == Mode::Passwords {
-      self.logins.clear();
+    match mode {
+      Mode::Apps if self.launches.is_none() => self.launches = Some(apps::Launches::load()),
+      Mode::Passwords => self.logins.clear(),
+      _ => {}
     }
     self.unmapped = None;
     self.session += 1;
@@ -187,6 +220,7 @@ impl Picker {
       mode,
       initial: search.to_owned(),
       query: search.to_owned(),
+      cursor: search.len(),
       matches: Vec::new(),
       selected: 0,
       offset: 0,
@@ -224,10 +258,48 @@ impl Picker {
   }
 
   fn set_status(&mut self, status: Status) {
+    self.reload(|picker| picker.status(status));
+  }
+
+  /// Sets the status without filtering again, for changes made inside `reload`.
+  fn status(&mut self, status: Status) {
     if let Some(view) = &mut self.view {
       view.status = status;
     }
+  }
+
+  /// Applies a change to the listed items or status, keeping the same item selected when it
+  /// remains listed and the same row otherwise.
+  fn reload(&mut self, change: impl FnOnce(&mut Self)) {
+    let item = self.selected_item();
+    change(self);
     self.refilter(true);
+    if let Some(row) = item.and_then(|item| self.row_of(&item)) {
+      self.select(row as isize);
+    }
+  }
+
+  fn selected_item(&self) -> Option<Item> {
+    let view = self.view.as_ref()?;
+    let index = *view.matches.get(view.selected)?;
+    match (&view.step, view.mode) {
+      (Step::List, Mode::Apps) => Some(Item::App(self.apps.get(index)?.id.clone())),
+      (Step::List, Mode::Clipboard) => Some(Item::Clip(self.clips.get(index)?.id)),
+      (Step::List, Mode::Passwords) => Some(Item::Login(self.logins.get(index)?.id.clone())),
+      _ => None,
+    }
+  }
+
+  fn row_of(&self, item: &Item) -> Option<usize> {
+    let view = self
+      .view
+      .as_ref()
+      .filter(|view| matches!(view.step, Step::List))?;
+    view.matches.iter().position(|&index| match item {
+      Item::App(id) => self.apps.get(index).is_some_and(|app| app.id == *id),
+      Item::Clip(id) => self.clips.get(index).is_some_and(|clip| clip.id == *id),
+      Item::Login(id) => self.logins.get(index).is_some_and(|login| login.id == *id),
+    })
   }
 
   fn showing(&self, mode: Mode) -> bool {
@@ -242,13 +314,23 @@ impl Picker {
       (Step::Wipe, _) => Vec::new(),
       (Step::Actions(..), _) => {
         let actions = vault::ACTIONS.map(|(_, name)| Haystack::new([(name, 1, true)]));
-        ranked(&view.query, actions.iter())
+        ranked(&view.query, actions.iter().map(|action| (action, 0)))
       }
       // Entry names stay hidden until the vault is known to be unlocked.
       (_, Mode::Passwords) if view.status != Status::Ready => Vec::new(),
-      (_, Mode::Apps) => ranked(&view.query, self.apps.iter().map(|app| &app.search)),
-      (_, Mode::Clipboard) => ranked(&view.query, self.clips.iter().map(|clip| &clip.search)),
-      (_, Mode::Passwords) => ranked(&view.query, self.logins.iter().map(|login| &login.search)),
+      (_, Mode::Apps) => {
+        let launches = self.launches.as_ref();
+        let rank = |app: &apps::App| launches.map_or(0, |launches| launches.rank(&app.id));
+        ranked(
+          &view.query,
+          self.apps.iter().map(|app| (&app.search, rank(app))),
+        )
+      }
+      (_, Mode::Clipboard) => ranked(&view.query, self.clips.iter().map(|clip| (&clip.search, 0))),
+      (_, Mode::Passwords) => ranked(
+        &view.query,
+        self.logins.iter().map(|login| (&login.search, 0)),
+      ),
     };
     view.hover = None;
     if keep {
@@ -278,16 +360,19 @@ impl Picker {
     };
     match std::mem::replace(&mut view.step, Step::List) {
       Step::List => self.close(),
-      Step::Actions(_, query, selected) => {
-        view.query = query;
+      Step::Actions(login, query, selected) => {
+        view.set_query(query);
         self.refilter(false);
-        self.select(selected as isize);
+        // A vault sync may have reordered the list while the actions were shown.
+        let row = self.row_of(&Item::Login(login.id)).unwrap_or(selected);
+        self.select(row as isize);
       }
       Step::Wipe => self.refilter(true),
     }
   }
 
-  fn edit(&mut self, edit: impl FnOnce(&mut String)) -> bool {
+  /// Edits the query, returning whether it or the cursor changed.
+  fn edit(&mut self, edit: impl FnOnce(&mut String, &mut usize)) -> bool {
     let Some(view) = self
       .view
       .as_mut()
@@ -295,13 +380,19 @@ impl Picker {
     else {
       return false;
     };
-    let previous = view.query.len();
-    edit(&mut view.query);
-    let changed = view.query.len() != previous;
-    if changed {
+    let previous = (view.query.len(), view.cursor);
+    edit(&mut view.query, &mut view.cursor);
+    if view.query.len() != previous.0 {
       self.refilter(false);
+      return true;
     }
-    changed
+    view.cursor != previous.1
+  }
+
+  /// Inserts clipboard text at the cursor, with line breaks and tabs as spaces.
+  pub fn paste(&mut self, text: &str) -> bool {
+    let text = text.replace(char::is_control, " ");
+    self.edit(|query, cursor| crate::line::insert(query, cursor, &text))
   }
 
   pub fn key(&mut self, key: Key) -> (bool, Option<Command>) {
@@ -335,7 +426,9 @@ impl Picker {
     let movement = match sym {
       keysyms::KEY_Up | keysyms::KEY_ISO_Left_Tab => Some(-1),
       keysyms::KEY_Down | keysyms::KEY_Tab => Some(1),
-      keysyms::KEY_p | keysyms::KEY_k if key.ctrl => Some(-1),
+      keysyms::KEY_p if key.ctrl => Some(-1),
+      // Ctrl+K moves up only when there is nothing after the cursor for it to delete.
+      keysyms::KEY_k if key.ctrl && view.cursor == view.query.len() => Some(-1),
       keysyms::KEY_n | keysyms::KEY_j if key.ctrl => Some(1),
       keysyms::KEY_Page_Up => Some(-rows),
       keysyms::KEY_Page_Down => Some(rows),
@@ -358,29 +451,25 @@ impl Picker {
           self.back();
           true
         }
-        keysyms::KEY_BackSpace => self.edit(|query| {
-          query.pop();
-        }),
-        keysyms::KEY_w if key.ctrl => self.edit(|query| {
-          let start = query
-            .trim_end()
-            .trim_end_matches(|c: char| !c.is_whitespace())
-            .len();
-          query.truncate(start);
-        }),
-        keysyms::KEY_u if key.ctrl => self.edit(String::clear),
+        _ if key.paste() => return (false, Some(Command::Paste)),
         keysyms::KEY_1 if key.alt && clipboard => return (false, Some(Command::Delete)),
         keysyms::KEY_0 if key.alt && clipboard && !self.clips.is_empty() => {
           view.step = Step::Wipe;
           view.hover = None;
           true
         }
-        _ if key.printable() => self.edit(|query| {
-          if query.len() + key.text.len() <= 256 {
-            query.push_str(key.text);
-          }
-        }),
-        _ => false,
+        keysyms::KEY_1..=keysyms::KEY_4 if key.alt && view.mode == Mode::Passwords => {
+          return (
+            false,
+            Some(Command::Perform((sym - keysyms::KEY_1) as usize)),
+          );
+        }
+        _ => {
+          let text = if key.alt { "" } else { key.text };
+          self.edit(|query, cursor| {
+            crate::line::key(query, cursor, sym, key.ctrl, text);
+          })
+        }
       }
     };
     let previews = changed && self.showing(Mode::Clipboard);
@@ -472,18 +561,19 @@ impl Haystack {
   }
 }
 
-fn ranked<'a>(query: &str, items: impl ExactSizeIterator<Item = &'a Haystack>) -> Vec<usize> {
+/// Orders matching items by score, then by preference such as app launch history, then by index.
+fn ranked<'a>(query: &str, items: impl Iterator<Item = (&'a Haystack, u32)>) -> Vec<usize> {
+  use std::cmp::Reverse;
   let query = query.to_lowercase();
   let tokens: Vec<_> = query.split_whitespace().collect();
-  if tokens.is_empty() {
-    return (0..items.len()).collect();
-  }
   let mut scored: Vec<_> = items
     .enumerate()
-    .filter_map(|(index, item)| Some((std::cmp::Reverse(item.score(&tokens)?), index)))
+    .filter_map(|(index, (item, preference))| {
+      Some((Reverse(item.score(&tokens)?), Reverse(preference), index))
+    })
     .collect();
   scored.sort_unstable();
-  scored.into_iter().map(|(_, index)| index).collect()
+  scored.into_iter().map(|(.., index)| index).collect()
 }
 
 fn field_score(token: &str, text: &str, fuzzy: bool) -> Option<i32> {
@@ -566,6 +656,8 @@ pub struct Controller {
   model: Rc<RefCell<Model>>,
   refresh: Rc<dyn Fn()>,
   services: Rc<Services>,
+  saving_launches: Cell<bool>,
+  pending_launches: Cell<bool>,
 }
 
 impl Controller {
@@ -574,6 +666,8 @@ impl Controller {
       model,
       refresh,
       services,
+      saving_launches: Cell::new(false),
+      pending_launches: Cell::new(false),
     })
   }
 
@@ -586,7 +680,7 @@ impl Controller {
           picker.close();
         } else {
           view.initial = search.to_owned();
-          view.query = search.to_owned();
+          view.set_query(search.to_owned());
           view.step = Step::List;
           picker.refilter(false);
         }
@@ -613,6 +707,8 @@ impl Controller {
     match command {
       Command::Activate => self.activate(),
       Command::Delete => self.delete(),
+      Command::Paste => self.paste(),
+      Command::Perform(index) => self.perform(index),
       Command::Previews => self.previews(),
       Command::Scale => {
         self.load_apps();
@@ -646,36 +742,31 @@ impl Controller {
           }
         });
       }
-      (Step::Actions(login, ..), _) => {
-        let Some(index) = selected else {
-          return;
-        };
-        let (action, id) = (vault::ACTIONS[index].0, login.id.clone());
-        picker.close();
-        let (unmapped, wait) = mpsc::channel();
-        picker.unmapped = Some(unmapped);
-        drop(model);
-        (self.refresh)();
-        let controller = self.clone();
-        background(
-          move || vault::perform(action, &id, &wait),
-          move |result| {
-            if let Err(error) = result {
-              controller.notify("Password picker", error);
-            }
-          },
-        );
+      (Step::Actions(..), _) => {
+        if let Some(index) = selected {
+          drop(model);
+          self.perform(index);
+        }
       }
       (Step::List, Mode::Apps) => {
         let Some(app) = selected.and_then(|index| picker.apps.get(index)) else {
           return;
         };
         let result = apps::launch(app);
+        let id = app.id.clone();
         picker.close();
         drop(model);
         (self.refresh)();
-        if let Err(error) = result {
-          self.notify("Could not launch application", error);
+        match result {
+          Ok(()) => {
+            {
+              let picker = &mut self.model.borrow_mut().picker;
+              let launches = picker.launches.get_or_insert_with(apps::Launches::load);
+              launches.record(&id);
+            }
+            self.save_launches();
+          }
+          Err(error) => self.notify("Could not launch application", error),
         }
       }
       (Step::List, Mode::Clipboard) => {
@@ -702,16 +793,73 @@ impl Controller {
         let Some(login) = selected.and_then(|index| picker.logins.get(index)) else {
           return;
         };
-        view.step = Step::Actions(
-          login.clone(),
-          std::mem::take(&mut view.query),
-          view.selected,
-        );
+        let query = view.set_query(String::new());
+        view.step = Step::Actions(login.clone(), query, view.selected);
         picker.refilter(false);
         drop(model);
         (self.refresh)();
       }
     }
+  }
+
+  /// Runs vault action `index` on the login whose actions are shown or that is selected.
+  fn perform(self: &Rc<Self>, index: usize) {
+    let mut model = self.model.borrow_mut();
+    let picker = &mut model.picker;
+    let Some(view) = picker
+      .view
+      .as_ref()
+      .filter(|view| view.mode == Mode::Passwords)
+    else {
+      return;
+    };
+    let login = match &view.step {
+      Step::Actions(login, ..) => Some(login),
+      _ => view.selected_row().and_then(|row| picker.logins.get(row)),
+    };
+    let (Some(login), Some(&(action, _))) = (login, vault::ACTIONS.get(index)) else {
+      return;
+    };
+    let id = login.id.clone();
+    picker.close();
+    let (unmapped, wait) = mpsc::channel();
+    picker.unmapped = Some(unmapped);
+    drop(model);
+    (self.refresh)();
+    let controller = self.clone();
+    background(
+      move || vault::perform(action, &id, &wait),
+      move |result| {
+        if let Err(error) = result {
+          controller.notify("Password picker", error);
+        }
+      },
+    );
+  }
+
+  /// Reads text from the clipboard into the query of the picker session that asked for it.
+  fn paste(self: &Rc<Self>) {
+    let session = self.model.borrow().picker.session;
+    let controller = self.clone();
+    background(
+      || run("wl-paste", &["--no-newline", "--type", "text"], None),
+      move |result| {
+        let Ok(text) = result else {
+          return;
+        };
+        let mut model = controller.model.borrow_mut();
+        let picker = &mut model.picker;
+        if picker.session != session || !picker.paste(&String::from_utf8_lossy(&text)) {
+          return;
+        }
+        let previews = picker.showing(Mode::Clipboard);
+        drop(model);
+        (controller.refresh)();
+        if previews {
+          controller.previews();
+        }
+      },
+    );
   }
 
   fn delete(self: &Rc<Self>) {
@@ -745,6 +893,31 @@ impl Controller {
     );
   }
 
+  /// Serializes launch-history writes so an older snapshot cannot overwrite a newer launch.
+  fn save_launches(self: &Rc<Self>) {
+    if self.saving_launches.replace(true) {
+      self.pending_launches.set(true);
+      return;
+    }
+    let Some(launches) = self.model.borrow().picker.launches.clone() else {
+      self.saving_launches.set(false);
+      return;
+    };
+    let controller = self.clone();
+    background(
+      move || launches.save(),
+      move |result| {
+        if let Err(error) = result {
+          eprintln!("Save app launches: {error}");
+        }
+        controller.saving_launches.set(false);
+        if controller.pending_launches.replace(false) {
+          controller.save_launches();
+        }
+      },
+    );
+  }
+
   fn load_apps(self: &Rc<Self>) {
     let mut model = self.model.borrow_mut();
     let picker = &mut model.picker;
@@ -773,12 +946,14 @@ impl Controller {
               .map(|(name, art)| (name, art.and_then(image))),
           );
         }
-        if picker.apps != apps {
-          picker.apps = apps;
-          picker.refilter(true);
-        }
-        if picker.showing(Mode::Apps) {
-          picker.set_status(Status::Ready);
+        let showing = picker.showing(Mode::Apps);
+        if showing || picker.apps != apps {
+          picker.reload(|picker| {
+            picker.apps = apps;
+            if showing {
+              picker.status(Status::Ready);
+            }
+          });
         }
         let again = std::mem::take(&mut picker.apps_stale);
         drop(model);
@@ -809,11 +984,13 @@ impl Controller {
           let ids: HashSet<u64> = clips.iter().map(|clip| clip.id).collect();
           picker.images.retain(|key, _| ids.contains(&key.0));
           picker.texts.retain(|id, _| ids.contains(id));
-          picker.clips = clips;
-          picker.clips_loaded = true;
-          if showing {
-            picker.set_status(Status::Ready);
-          }
+          picker.reload(|picker| {
+            picker.clips = clips;
+            picker.clips_loaded = true;
+            if showing {
+              picker.status(Status::Ready);
+            }
+          });
         }
         Err(error) if showing => picker.set_status(Status::Failed(error)),
         Err(_) => {}
@@ -886,8 +1063,10 @@ impl Controller {
           controller.update(session, |picker| match result {
             Ok(logins) => {
               synced.set(sync);
-              picker.logins = logins;
-              picker.set_status(Status::Ready);
+              picker.reload(|picker| {
+                picker.logins = logins;
+                picker.status(Status::Ready);
+              });
             }
             Err(error) if !sync => {
               if picker

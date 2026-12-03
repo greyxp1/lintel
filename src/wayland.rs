@@ -765,6 +765,7 @@ impl Desktop {
       text: &text,
       ctrl: active(xkb::MOD_NAME_CTRL),
       alt: active(xkb::MOD_NAME_ALT),
+      shift: active(xkb::MOD_NAME_SHIFT),
     };
     let repeats =
       keyboard.get_keymap().key_repeats(code) && input.sym() != xkb::keysyms::KEY_Escape;
@@ -780,46 +781,25 @@ impl Desktop {
   }
 
   fn edit_search_key(&mut self, key: u32) -> bool {
-    use xkbcommon::xkb::{Keycode, keysyms};
+    use xkbcommon::xkb;
     let Some(keyboard) = &self.keyboard_state else {
       return false;
     };
-    let key = Keycode::new(key.saturating_add(8));
+    let key = xkb::Keycode::new(key.saturating_add(8));
     let mut model = self.model.borrow_mut();
     if !self.bar_keyboard_focus || !model.search_keyboard() {
       return false;
     }
-    let query = &model.search_query;
-    let cursor = model.search_cursor;
-    let before = query[..cursor]
-      .char_indices()
-      .next_back()
-      .map_or(cursor, |(index, _)| index);
-    let after = cursor + query[cursor..].chars().next().map_or(0, char::len_utf8);
-    let previous_len = query.len();
-    match keyboard.key_get_one_sym(key).raw() {
-      keysyms::KEY_Left => model.search_cursor = before,
-      keysyms::KEY_Right => model.search_cursor = after,
-      keysyms::KEY_Home => model.search_cursor = 0,
-      keysyms::KEY_End => model.search_cursor = previous_len,
-      keysyms::KEY_BackSpace => {
-        model.search_query.replace_range(before..cursor, "");
-        model.search_cursor = before;
-      }
-      keysyms::KEY_Delete => {
-        model.search_query.replace_range(cursor..after, "");
-      }
-      _ => {
-        let input = keyboard.key_get_utf8(key);
-        if input.is_empty()
-          || previous_len + input.len() > 256
-          || input.chars().any(char::is_control)
-        {
-          return false;
-        }
-        model.search_query.insert_str(cursor, &input);
-        model.search_cursor += input.len();
-      }
+    let previous_len = model.search_query.len();
+    let search = &mut *model;
+    if !crate::line::key(
+      &mut search.search_query,
+      &mut search.search_cursor,
+      keyboard.key_get_one_sym(key).raw(),
+      keyboard.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
+      &keyboard.key_get_utf8(key),
+    ) {
+      return false;
     }
     let edited = model.search_query.len() != previous_len;
     if edited {

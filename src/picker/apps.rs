@@ -6,15 +6,18 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cairo::{Context, Format, ImageSurface};
 use gio::glib::variant::ToVariant;
 use gio::glib::{self, Variant};
 use gio::prelude::*;
 use gio::{Cancellable, DBusCallFlags, DesktopAppInfo};
+use serde::{Deserialize, Serialize};
 
 use super::Haystack;
 use crate::media::{Art, decode_art};
+use crate::state;
 
 #[derive(PartialEq)]
 pub struct App {
@@ -24,6 +27,51 @@ pub struct App {
   pub detail: Option<String>,
   pub icon: Option<String>,
   pub search: Haystack,
+}
+
+const LAUNCHES: &str = "app-launches.json";
+const HALF_LIFE: f64 = 7.0 * 86400.0;
+
+/// Launch counts by desktop ID that halve every week, with the time of their last update.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Launches(HashMap<String, (f64, u64)>);
+
+impl Launches {
+  pub fn load() -> Self {
+    state::load(LAUNCHES).unwrap_or_default()
+  }
+
+  fn decayed((count, time): (f64, u64), now: u64) -> f64 {
+    count * 0.5_f64.powf(now.saturating_sub(time) as f64 / HALF_LIFE)
+  }
+
+  /// How strongly `id` is preferred, from its decayed launch count.
+  pub fn rank(&self, id: &str) -> u32 {
+    self
+      .0
+      .get(id)
+      .map_or(0, |&entry| (Self::decayed(entry, now()) * 1000.0) as u32)
+  }
+
+  pub fn record(&mut self, id: &str) {
+    let now = now();
+    self.0.retain(|_, entry| Self::decayed(*entry, now) >= 0.05);
+    let count = self
+      .0
+      .get(id)
+      .map_or(0.0, |&entry| Self::decayed(entry, now));
+    self.0.insert(id.to_owned(), (count + 1.0, now));
+  }
+
+  pub fn save(&self) -> std::io::Result<()> {
+    state::write(LAUNCHES, self)
+  }
+}
+
+fn now() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |time| time.as_secs())
 }
 
 /// Reads every visible desktop entry and renders the icons not in `known`.

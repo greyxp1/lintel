@@ -2,6 +2,7 @@ mod audio;
 mod calendar;
 mod github;
 mod inbox;
+mod line;
 mod mail;
 mod media;
 mod picker;

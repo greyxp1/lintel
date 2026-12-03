@@ -263,9 +263,25 @@ fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
   } else {
     search_symbol(cr, PAD + 20, PAD + FIELD / 2)?;
   }
-  let right = PAD + field_width - 14;
-  let (placeholder, text) = match &view.prompt {
-    Some(prompt) => (prompt.prompt.clone(), "•".repeat(prompt.input.chars())),
+  let mut right = PAD + field_width - 14;
+  // Clipboard shortcuts are shown until typing needs the room.
+  if view.mode == Mode::Clipboard
+    && matches!(view.step, Step::List)
+    && view.query.is_empty()
+    && view.rows_visible()
+  {
+    let layout = text_layout(cr, "Alt+1 delete   Alt+0 wipe", 12, Normal);
+    right -= layout.pixel_extents().1.width();
+    cr.move_to(f64::from(right), f64::from(PAD + FIELD / 2 - 8));
+    pangocairo::functions::show_layout(cr, &layout);
+    right -= 12;
+  }
+  let (placeholder, text, cursor) = match &view.prompt {
+    Some(prompt) => {
+      let dots = "•".repeat(prompt.input.chars());
+      let end = dots.len();
+      (prompt.prompt.clone(), dots, end)
+    }
     None => (
       match (&view.step, view.mode) {
         (Step::Actions(login, ..), _) => format!("Choose an action for {}", login.name),
@@ -274,6 +290,7 @@ fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
         (_, Mode::Passwords) => "Search passwords".into(),
       },
       view.query.clone(),
+      view.cursor,
     ),
   };
   let empty = text.is_empty();
@@ -281,7 +298,11 @@ fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
   let (_, extents) = layout.pixel_extents();
   let x = PAD + 40;
   let width = right - x;
-  let caret = if empty { 0 } else { extents.width() };
+  let caret = if empty {
+    0
+  } else {
+    layout.cursor_pos(cursor as i32).0.x() / pango::SCALE
+  };
   let scroll = f64::from((caret - width + 2).max(0));
   let y = f64::from(PAD + (FIELD - extents.height()) / 2);
   cr.save()?;
@@ -412,6 +433,16 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
     let text_rect = |x| (x, y, left + width - ROW_PAD - x, height);
     match (&view.step, view.mode) {
       (Step::Actions(..), _) => {
+        // Alt with the number also runs the action from the password list.
+        color(cr, DIM, 1.0);
+        label(
+          cr,
+          &format!("Alt+{}", index + 1),
+          (text_x, y + height / 2 - 8, left + width - ROW_PAD - text_x),
+          13,
+          Normal,
+          Right,
+        );
         entry(
           cr,
           vault::ACTIONS[index].1,
