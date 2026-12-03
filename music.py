@@ -48,6 +48,10 @@ class PlaylistEditError(Exception):
     pass
 
 
+def signed_in():
+    return SESSION.is_file() or (CLIENT.is_file() and OAUTH.is_file())
+
+
 def connect_library():
     if SESSION.is_file():
         return YTMusic(str(SESSION))
@@ -204,13 +208,15 @@ def login(on_closed):
     visitor = client.base_headers.get("X-Goog-Visitor-Id")
     if visitor:
         headers["X-Goog-Visitor-Id"] = visitor
-    if CACHE.is_dir():
-        shutil.rmtree(CACHE)
-    with tempfile.TemporaryDirectory(dir=CONFIG) as temp:
-        saved = Path(temp) / "session.json"
-        saved.write_text(json.dumps(headers))
-        saved.replace(SESSION)
-    return [playlist(item) for item in playlists if item.get("playlistId")]
+    library = [playlist(item) for item in playlists if item.get("playlistId")]
+    with (CONFIG / "youtube.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if CACHE.is_dir():
+            shutil.rmtree(CACHE)
+        LIBRARY.unlink(missing_ok=True)
+        save_json(SESSION, headers)
+        save_cache(LIBRARY, library)
+    return library
 
 
 def playlist(item):
@@ -624,14 +630,13 @@ def main():
     args = parser.parse_args()
 
     os.umask(0o077)
-    if args.command not in ("login", "logout") and not (SESSION.is_file() or (CLIENT.is_file() and OAUTH.is_file())):
+    if args.command not in ("login", "logout") and not signed_in():
         print("Sign in to see saved playlists", file=sys.stderr)
         return 3
     CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         if args.command == "login":
             playlists = login(lambda: print(flush=True) if args.library else None)
-            save_cache(LIBRARY, playlists)
             if args.library:
                 print(json.dumps(playlists, ensure_ascii=False))
         else:
@@ -648,11 +653,6 @@ def main():
                     keep_lyrics(lyric_path, timed)
                     print(json.dumps(timed, ensure_ascii=False))
                     return 0
-            if args.command == "playlist" and args.prefer_cache:
-                cached = cached_playlist(cache_file(CACHE, args.playlist_id))
-                if cached is not None:
-                    print(json.dumps(cached, ensure_ascii=False))
-                    return 0
             with (CONFIG / "youtube.lock").open("a") as lock:
                 reading_browser = SESSION.is_file() and args.command in (
                     "library", "playlist", "search", "lyrics",
@@ -661,8 +661,22 @@ def main():
                 if args.command == "logout":
                     logout()
                     return 0
+                if reading_browser and not SESSION.is_file():
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                if not signed_in():
+                    print("Sign in to see saved playlists", file=sys.stderr)
+                    return 3
+                if args.command == "playlist" and args.prefer_cache:
+                    cached = cached_playlist(cache_file(CACHE, args.playlist_id))
+                    if cached is not None:
+                        print(json.dumps(cached, ensure_ascii=False))
+                        return 0
                 client = connect_library()
-                result = handle(client, args)
+                try:
+                    result = handle(client, args)
+                except ExpiredSession:
+                    LIBRARY.unlink(missing_ok=True)
+                    raise
                 if args.command == "lyrics" and not result:
                     result = timed
                 if args.command == "library":
@@ -683,7 +697,6 @@ def main():
         print(error, file=sys.stderr)
         return 1
     except ExpiredSession:
-        LIBRARY.unlink(missing_ok=True)
         print("YouTube Music sign-in expired", file=sys.stderr)
         return 4
     except (KeyboardInterrupt, EOFError):
