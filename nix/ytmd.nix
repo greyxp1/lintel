@@ -16,7 +16,7 @@
     rev = "v${finalAttrs.version}";
     hash = "sha256-4sYShXhEIj6vqzT8SVvBS6tx2ucgSDxihk9dSx+LxCo=";
   };
-  patches = [./ytmd-playlist-edit.patch];
+  patches = [./ytmd-playlist-edit.patch ./ytmd-loudness.patch];
   vendorHash = "sha256-q6Yt7gRTlrIV32W5LV6USmrtHauopPgXfUsFw9tzIJk=";
   subPackages = ["cmd/ytm" "cmd/ytmd"];
   env.CGO_ENABLED = 0;

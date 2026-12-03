@@ -1,0 +1,192 @@
+diff --git a/internal/daemon/harness_test.go b/internal/daemon/harness_test.go
+index 9281cc6..215ba31 100644
+--- a/internal/daemon/harness_test.go
++++ b/internal/daemon/harness_test.go
+@@ -32,7 +32,7 @@ const wait = 5 * time.Second
+ type instantResolver struct{}
+ 
+ func (instantResolver) Resolve(_ context.Context, id string) (stream.Stream, error) {
+-	return stream.Stream{URL: "https://audio/" + id}, nil
++	return stream.Stream{URL: "https://audio/" + id, LoudnessDb: -6}, nil
+ }
+ 
+ func (instantResolver) Forget(string) {}
+diff --git a/internal/playback/playback.go b/internal/playback/playback.go
+index c8ef32c..d1605d2 100644
+--- a/internal/playback/playback.go
++++ b/internal/playback/playback.go
+@@ -147,9 +147,9 @@ func (pb *Playback) Follow() {
+ 	if current := p.Current(); current != pb.song {
+ 		pb.switchSong(current)
+ 	}
+-	if volume := gain(p); pb.engine != nil && volume != pb.volume {
+-		pb.volume = volume
+-		pb.engine.SetVolume(volume)
++	// Until a stream loads, resolved sets its volume.
++	if pb.state >= released {
++		pb.followVolume()
+ 	}
+ 	if p.Position() != pb.pos {
+ 		pb.pos = p.Position()
+@@ -211,11 +211,21 @@ func (pb *Playback) readPosition() {
+ 	}
+ }
+ 
+-func gain(p *player.Player) float64 {
+-	if p.IsMuted() {
++// followVolume passes gain on to the engine when it changed.
++func (pb *Playback) followVolume() {
++	if volume := pb.gain(); volume != pb.volume {
++		pb.volume = volume
++		pb.engine.SetVolume(volume)
++	}
++}
++
++// gain is the player's volume, 0 when muted, times the stream's loudness
++// gain, never above 1 so that no sample clips.
++func (pb *Playback) gain() float64 {
++	if pb.player.IsMuted() {
+ 		return 0
+ 	}
+-	return p.Volume()
++	return min(pb.player.Volume()*pb.stream.Gain(), 1)
+ }
+ 
+ func expiring(s stream.Stream) bool {
+@@ -268,12 +278,15 @@ func (pb *Playback) resolved(s stream.Stream, err error) {
+ 		pb.playFailed(err)
+ 		return
+ 	}
++	// Set first, so that a new engine starts at its gain.
++	pb.stream = s
+ 	if !pb.startEngine() {
+ 		return
+ 	}
+ 	p, song := pb.player, pb.currentSong()
+-	pb.stream, pb.state, pb.isStalled, pb.seconds = s, loading, false, 0
++	pb.state, pb.isStalled, pb.seconds = loading, false, 0
+ 	pb.loads++
++	pb.followVolume()
+ 	pb.engine.SetInfo(audio.Info{
+ 		Title: song.Title, Artist: song.Artist, Album: song.Album,
+ 		Seconds: float64(song.Seconds),
+@@ -298,7 +311,7 @@ func (pb *Playback) startEngine() bool {
+ 		pb.resolver, pb.state = nil, unloaded
+ 		return false
+ 	}
+-	pb.engine, pb.volume = eng, gain(pb.player)
++	pb.engine, pb.volume = eng, pb.gain()
+ 	eng.SetVolume(pb.volume)
+ 	return true
+ }
+diff --git a/internal/playback/playback_test.go b/internal/playback/playback_test.go
+index d59d39d..d66d783 100644
+--- a/internal/playback/playback_test.go
++++ b/internal/playback/playback_test.go
+@@ -39,7 +39,7 @@ func (r *instantResolver) Resolve(_ context.Context, id string) (stream.Stream,
+ 	if r.err != nil {
+ 		return stream.Stream{}, r.err
+ 	}
+-	return stream.Stream{URL: "https://audio/" + id, Expires: r.expires}, nil
++	return stream.Stream{URL: "https://audio/" + id, Expires: r.expires, LoudnessDb: -6}, nil
+ }
+ 
+ func (r *instantResolver) Forget(id string) {
+diff --git a/internal/stream/player.go b/internal/stream/player.go
+index fdd9e25..149d01c 100644
+--- a/internal/stream/player.go
++++ b/internal/stream/player.go
+@@ -2,6 +2,7 @@ package stream
+ 
+ import (
+ 	"bytes"
++	"cmp"
+ 	"context"
+ 	"encoding/json/v2"
+ 	"fmt"
+@@ -75,6 +76,13 @@ type playerResponse struct {
+ 		ExpiresInSeconds string   `json:"expiresInSeconds"`
+ 		AdaptiveFormats  []format `json:"adaptiveFormats"`
+ 	} `json:"streamingData"`
++	PlayerConfig struct {
++		AudioConfig struct {
++			LoudnessDb           float64 `json:"loudnessDb"`
++			PerceptualLoudnessDb float64 `json:"perceptualLoudnessDb"`
++			LoudnessTargetLkfs   float64 `json:"loudnessTargetLkfs"`
++		} `json:"audioConfig"`
++	} `json:"playerConfig"`
+ 	VideoDetails struct {
+ 		VideoID       string `json:"videoId"`
+ 		LengthSeconds string `json:"lengthSeconds"`
+@@ -100,17 +108,18 @@ func (t text) String() string {
+ }
+ 
+ type format struct {
+-	Itag             int    `json:"itag"`
+-	URL              string `json:"url"`
+-	SignatureCipher  string `json:"signatureCipher"`
+-	MimeType         string `json:"mimeType"`
+-	Bitrate          int    `json:"bitrate"`
+-	AverageBitrate   int    `json:"averageBitrate"`
+-	ContentLength    string `json:"contentLength"`
+-	ApproxDurationMs string `json:"approxDurationMs"`
+-	IsDrc            bool   `json:"isDrc"`
+-	DrmFamilies      []any  `json:"drmFamilies"`
+-	Type             string `json:"type"`
++	Itag             int     `json:"itag"`
++	URL              string  `json:"url"`
++	SignatureCipher  string  `json:"signatureCipher"`
++	MimeType         string  `json:"mimeType"`
++	Bitrate          int     `json:"bitrate"`
++	AverageBitrate   int     `json:"averageBitrate"`
++	ContentLength    string  `json:"contentLength"`
++	ApproxDurationMs string  `json:"approxDurationMs"`
++	IsDrc            bool    `json:"isDrc"`
++	LoudnessDb       float64 `json:"loudnessDb"`
++	DrmFamilies      []any   `json:"drmFamilies"`
++	Type             string  `json:"type"`
+ 	// TargetDurationSec is only set on live segments.
+ 	TargetDurationSec float64 `json:"targetDurationSec"`
+ 	AudioTrack        *struct {
+@@ -248,6 +257,13 @@ func (pr *playerResponse) stream(c client, now time.Time) (Stream, error) {
+ 	if s.Seconds == 0 {
+ 		s.Seconds = float64(atoi64(pr.VideoDetails.LengthSeconds))
+ 	}
++	// VISIONOS gives loudnessDb per format only, and perceptualLoudnessDb
++	// in LKFS rather than relative to the target.
++	ac := pr.PlayerConfig.AudioConfig
++	s.LoudnessDb = cmp.Or(f.LoudnessDb, ac.LoudnessDb)
++	if s.LoudnessDb == 0 && ac.PerceptualLoudnessDb != 0 {
++		s.LoudnessDb = ac.PerceptualLoudnessDb - cmp.Or(ac.LoudnessTargetLkfs, -14)
++	}
+ 	// googlevideo ignores it today, but the URL was issued to this agent.
+ 	if c.UserAgent != "" {
+ 		s.Header = http.Header{"User-Agent": {c.UserAgent}}
+diff --git a/internal/stream/stream.go b/internal/stream/stream.go
+index b40f036..cc4ed6b 100644
+--- a/internal/stream/stream.go
++++ b/internal/stream/stream.go
+@@ -7,6 +7,7 @@ package stream
+ import (
+ 	"context"
+ 	"errors"
++	"math"
+ 	"net/http"
+ 	"time"
+ )
+@@ -28,6 +29,15 @@ type Stream struct {
+ 	// Header is sent when fetching URL, e.g. the User-Agent of the client
+ 	// it was issued to.
+ 	Header http.Header
++	// LoudnessDb is how much louder than YouTube's -14 LKFS target the
++	// song is, 0 when unknown.
++	LoudnessDb float64
++}
++
++// Gain evens out loudness between songs: it brings a song 6 dB under
++// YouTube's target.
++func (s Stream) Gain() float64 {
++	return min(max(math.Pow(10, -(s.LoudnessDb+6)/20), 0.1), 1.42)
+ }
+ 
+ // Resolver finds a song's audio. Implementations must be safe for
