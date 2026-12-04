@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::{Haystack, copy, output, run};
+use super::{Haystack, output, run};
 use crate::media::{Art, decode_art};
 use crate::pinentry::{Prompt, Socket};
+use crate::process::copy;
 
 // Typing starts once the compositor confirms the unmap, or after this if it never does.
 const UNMAP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -215,6 +216,6 @@ pub fn perform(action: Action, id: &str, unmapped: &Receiver<()>) -> Result<(), 
       settle()?;
       write(&value)
     }
-    Action::Code => copy(&run("rbw", &["code", id], None)?, true),
+    Action::Code => copy(&run("rbw", &["code", id], None)?, &["--trim-newline"]),
   }
 }

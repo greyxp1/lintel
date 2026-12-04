@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::media::Art;
-use crate::services::Services;
+use crate::services::{DEFAULT_TIMEOUT, Services};
 use crate::ui::{Notice, NoticeSection, image};
 
 pub enum Event {
@@ -62,7 +62,9 @@ pub fn watch(
             mirrored: true,
             ..Notice::default()
           };
-          services.notify_local(key, notice, popup, move |_| open());
+          services.notify_local(key, notice, popup.then_some(DEFAULT_TIMEOUT), move |_| {
+            open()
+          });
         }
       }
     }

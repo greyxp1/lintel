@@ -5,8 +5,7 @@ pub mod vault;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::process::{Command as Process, Stdio};
+use std::process::Command as Process;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -19,7 +18,7 @@ pub use paint::{RADIUS, paint, size};
 
 use crate::background;
 use crate::pinentry::Prompt;
-use crate::services::Services;
+use crate::services::{DEFAULT_TIMEOUT, Services};
 use crate::ui::{Model, Notice, image};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -634,24 +633,6 @@ fn output(command: Process, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
   crate::process::stdout(&program, output)
 }
 
-fn copy(data: &[u8], trim: bool) -> Result<(), String> {
-  // The forked clipboard server would otherwise hold output pipes open.
-  let mut child = Process::new("wl-copy")
-    .args(trim.then_some("--trim-newline"))
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(|error| format!("Could not run wl-copy: {error}"))?;
-  if let Some(mut stdin) = child.stdin.take() {
-    let _ = stdin.write_all(data);
-  }
-  match child.wait() {
-    Ok(status) if status.success() => Ok(()),
-    _ => Err("Could not copy to the clipboard".into()),
-  }
-}
-
 pub struct Controller {
   model: Rc<RefCell<Model>>,
   refresh: Rc<dyn Fn()>,
@@ -1250,7 +1231,7 @@ impl Controller {
         body,
         ..Notice::default()
       },
-      true,
+      Some(DEFAULT_TIMEOUT),
       |_| {},
     );
   }

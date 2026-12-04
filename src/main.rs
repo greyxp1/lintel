@@ -8,6 +8,7 @@ mod media;
 mod picker;
 mod pinentry;
 mod process;
+mod recording;
 mod services;
 mod state;
 mod ui;
@@ -37,6 +38,7 @@ Usage: lintel [OPTIONS]
        lintel toggle-bar
        lintel toggle-audio
        lintel volume up|down
+       lintel record toggle|replay
        lintel picker apps|clipboard|passwords [--search QUERY]
        lintel pinentry [enroll|clear]
 
@@ -45,6 +47,8 @@ Options:
   --mail ADDRESS         Sync a Gmail inbox using its rbw app password
   --mail-password-file PATH
                          Read the Gmail app password from PATH instead of rbw
+  --recording-config PATH
+                         Enable screen recording and replay with JSON settings
   -h, --help             Show help";
 
 fn main() -> ExitCode {
@@ -97,6 +101,17 @@ fn run() -> Result<()> {
     }
     return services::step_volume(step);
   }
+  if args.peek().is_some_and(|arg| arg == "record") {
+    let method = match args.nth(1).as_deref() {
+      Some("toggle") => "ToggleRecording",
+      Some("replay") => "SaveReplay",
+      _ => return Err("expected record toggle or replay".into()),
+    };
+    if args.next().is_some() {
+      return Err("record takes one argument".into());
+    }
+    return services::shell_call(method, None);
+  }
   if args.peek().is_some_and(|arg| arg == "pinentry") {
     let command = args.nth(1);
     return match command.as_deref() {
@@ -123,6 +138,7 @@ fn run() -> Result<()> {
   let mut pinned = Vec::new();
   let mut mail = None;
   let mut mail_password_file = None;
+  let mut recording = recording::Config::default();
   while let Some(arg) = args.next() {
     match arg.as_str() {
       "--help" | "-h" => {
@@ -137,6 +153,11 @@ fn run() -> Result<()> {
         mail_password_file = Some(PathBuf::from(
           args.next().ok_or("missing mail password file")?,
         ));
+      }
+      "--recording-config" => {
+        let path = args.next().ok_or("missing recording config")?;
+        recording = serde_json::from_slice(&std::fs::read(&path)?)
+          .map_err(|error| format!("{path}: {error}"))?;
       }
       _ => return Err(format!("unknown argument {arg}. See lintel --help.").into()),
     }
@@ -213,6 +234,15 @@ fn run() -> Result<()> {
   let step_display = display.clone();
   let pickers = picker::Controller::new(model.clone(), refresh.clone(), services.clone());
   let toggle_picker = pickers.clone();
+  let recorder = recording::Recorder::new(
+    recording,
+    Path::new(&runtime),
+    display.clone(),
+    services.clone(),
+  );
+  let toggle_recording = recorder.clone();
+  let save_replay = recorder.clone();
+  let stop_recording = recorder.clone();
   services.bind_shell(
     move || {
       let mut state = bar_display.model.borrow_mut();
@@ -244,6 +274,8 @@ fn run() -> Result<()> {
     },
     move |step| queue_volume(&step_display, AudioChange::OutputStep(step)),
     move |mode, search| toggle_picker.toggle(mode, search),
+    move || toggle_recording.toggle(),
+    move || save_replay.save_replay(),
   )?;
 
   let fd = display.desktop.borrow().fd();
@@ -768,6 +800,7 @@ fn run() -> Result<()> {
           Action::Tray(address, method) => services.tray_action(&address, method),
           Action::Picker(command) => pickers.run(command),
           Action::Calendar(start) => calendar.fetch(start),
+          Action::StopRecording => stop_recording.stop(),
         }
       }
       display.draw(false);
@@ -794,6 +827,7 @@ fn run() -> Result<()> {
     });
   }
   main_loop.run();
+  recorder.shutdown();
   let _ = router.send(Route::Stop);
   let _ = route_worker.join();
   display.failed.borrow_mut().take().map_or(Ok(()), Err)

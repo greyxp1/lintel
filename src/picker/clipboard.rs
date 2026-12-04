@@ -1,5 +1,6 @@
-use super::{Haystack, copy, run};
+use super::{Haystack, run};
 use crate::media::{Art, thumbnail_art};
+use crate::process::copy;
 
 pub struct Clip {
   pub id: u64,
@@ -69,7 +70,7 @@ pub fn text(id: u64) -> Option<String> {
 }
 
 pub fn select(id: u64) -> Result<(), String> {
-  copy(&decode(id)?, false)
+  copy(&decode(id)?, &[])
 }
 
 pub fn delete(id: u64) -> Result<(), String> {

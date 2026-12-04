@@ -26,7 +26,7 @@ const PROPS: &str = "org.freedesktop.DBus.Properties";
 const SHELL: &str = "org.lintel.Shell";
 const SHELL_PATH: &str = "/org/lintel/Shell";
 const HISTORY_LIMIT: usize = 100;
-const DEFAULT_TIMEOUT: Duration = Duration::from_millis(5500);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(5500);
 const TRAY_LIMIT: usize = 32;
 
 const MAIL_HOSTS: [&str; 6] = [
@@ -295,11 +295,15 @@ impl Services {
     toggle: impl Fn() + 'static,
     step: impl Fn(i32) + 'static,
     picker: impl Fn(Mode, &str) + 'static,
+    record: impl Fn() + 'static,
+    replay: impl Fn() + 'static,
   ) -> Result<()> {
     claim(&self.bus, SHELL)?;
     let interface = DBusNodeInfo::for_xml(
       "<node><interface name='org.lintel.Shell'><method name='ToggleBar'/>\
       <method name='ToggleAudio'/>\
+      <method name='ToggleRecording'/>\
+      <method name='SaveReplay'/>\
       <method name='StepVolume'><arg type='i' direction='in'/></method>\
       <method name='TogglePicker'><arg type='s' direction='in'/>\
       <arg type='s' direction='in'/></method></interface></node>",
@@ -313,6 +317,8 @@ impl Services {
         match method {
           "ToggleBar" => bar(),
           "ToggleAudio" => toggle(),
+          "ToggleRecording" => record(),
+          "SaveReplay" => replay(),
           "StepVolume" => {
             let amount = args.child_get::<i32>(0);
             if !matches!(amount, -5 | 5) {
@@ -443,12 +449,12 @@ impl Services {
   }
 
   /// Shows a notice from inside Lintel, replacing the live notice registered under the same key.
-  /// Without `popup` it only joins the history.
+  /// Without a popup timeout it only joins the history.
   pub fn notify_local(
     self: &Rc<Self>,
     key: String,
     notice: Notice,
-    popup: bool,
+    popup: Option<Duration>,
     handler: impl Fn(&str) + 'static,
   ) {
     let replace = self
@@ -456,7 +462,7 @@ impl Services {
       .borrow()
       .iter()
       .find_map(|(id, local)| (local.key == key).then_some(*id));
-    let id = self.insert(replace, notice, popup.then_some(DEFAULT_TIMEOUT), popup);
+    let id = self.insert(replace, notice, popup, popup.is_some());
     self.local.borrow_mut().insert(
       id,
       Local {

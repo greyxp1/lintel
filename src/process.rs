@@ -37,3 +37,21 @@ pub fn stdout(program: &str, output: Output) -> Result<Vec<u8>, String> {
     )
   }
 }
+
+pub fn copy(data: &[u8], args: &[&str]) -> Result<(), String> {
+  // The forked clipboard server would otherwise hold output pipes open.
+  let mut child = Command::new("wl-copy")
+    .args(args)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .map_err(|error| format!("Could not run wl-copy: {error}"))?;
+  if let Some(mut stdin) = child.stdin.take() {
+    let _ = stdin.write_all(data);
+  }
+  match child.wait() {
+    Ok(status) if status.success() => Ok(()),
+    _ => Err("Could not copy to the clipboard".into()),
+  }
+}

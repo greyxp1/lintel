@@ -11,6 +11,7 @@ use pango::{Alignment, EllipsizeMode, FontDescription, SCALE, Weight};
 
 use crate::audio::{Device, MusicChannel, Stream, StreamId, Volume};
 use crate::media::{Art, Bookmark, LyricLine, Lyrics, Playlist, QueueSong, Song, Track};
+use crate::recording::State as Recording;
 
 pub(crate) const TEXT: u32 = 0xcdd6f4;
 pub(crate) const DIM: u32 = 0xa6adc8;
@@ -32,6 +33,8 @@ pub const MUSIC_X: i32 = WIDTH - HEADER_X - WING - UTILITY_WIDTH - 8;
 pub const AUDIO_X: i32 = MUSIC_X - UTILITY_WIDTH;
 const CLOCK_WIDTH: i32 = 96;
 const CLOCK_X: i32 = (WIDTH - CLOCK_WIDTH) / 2;
+/// The recording indicator fills the gap between the tray button and the clock.
+const RECORDING_X: i32 = TRAY_X + UTILITY_WIDTH;
 const BUTTON_WIDTH: i32 = 40;
 const PLAYER_X: i32 = MUSIC_PANEL_X + 340;
 const PLAYER_WIDTH: i32 = MUSIC_PANEL_WIDTH - 340;
@@ -404,6 +407,7 @@ pub enum Action {
   Picker(crate::picker::Command),
   /// Fetches the calendar grid starting at this day number.
   Calendar(i32),
+  StopRecording,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -585,6 +589,7 @@ pub struct Model {
   /// The week timeline's scroll position in pixels.
   week_scroll: i32,
   pub(crate) calendar: crate::calendar::Update,
+  pub recording: Recording,
 }
 
 impl Model {
@@ -1860,6 +1865,10 @@ impl Model {
       return None;
     }
     if y < HEIGHT {
+      if self.recording != Recording::Idle && (RECORDING_X..CLOCK_X).contains(&x) {
+        let recording = matches!(self.recording, Recording::Recording { .. });
+        return (recording && !right).then_some(Action::StopRecording);
+      }
       let (panel, _, _) = BUTTONS
         .into_iter()
         .find(|&(_, left, width)| (left..left + width).contains(&x))?;
@@ -5281,6 +5290,29 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
   }
   cr.fill()?;
+  if model.recording != Recording::Idle {
+    let started_at = match model.recording {
+      Recording::Recording { started_at } => Some(started_at),
+      _ => None,
+    };
+    // Starting and stopping dim the dot until the recorder settles.
+    color(cr, ERROR, if started_at.is_some() { 1.0 } else { 0.4 });
+    cr.arc(
+      f64::from(RECORDING_X + 9),
+      20.0,
+      4.0,
+      0.0,
+      std::f64::consts::TAU,
+    );
+    cr.fill()?;
+    if let Some(started_at) = started_at {
+      color(cr, TEXT, 1.0);
+      let elapsed = clock_text(started_at.elapsed().as_secs_f64());
+      // Long recordings may extend into the clock's centered padding.
+      let x = RECORDING_X + 17;
+      label(cr, &elapsed, (x, 12, CLOCK_X + 14 - x), 12, Semibold, Left);
+    }
+  }
   icon_color(Panel::Audio, ACCENT);
   paint_speaker(cr, f64::from(AUDIO_X + UTILITY_WIDTH / 2), 20.0)?;
   icon_color(Panel::Music, model.music_accent());
