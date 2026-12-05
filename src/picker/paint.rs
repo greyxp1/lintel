@@ -7,8 +7,8 @@ use pango::{EllipsizeMode, WrapMode};
 
 use super::{ImageKey, Mode, Picker, Status, Step, View, clipboard::Clip, vault};
 use crate::ui::{
-  ACCENT, DIM, ERROR, TEXT, color, fill_round, label, label_lines, picture, round, search_symbol,
-  text_layout,
+  ACCENT, DIM, ERROR, TEXT, color, edge_mask, fill_round, label, label_lines, picture, round,
+  search_symbol, text_layout,
 };
 
 pub const RADIUS: f64 = 14.0;
@@ -448,6 +448,9 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
     f64::from(list_height),
   );
   cr.clip();
+  if max > 0.0 {
+    cr.push_group();
+  }
   // Rows paint at their unscrolled positions, shifted together by the offset.
   cr.translate(0.0, -offset);
   for (row, &index) in view
@@ -556,6 +559,18 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
         entry(cr, &login.name, user, text_rect(label_x), (16, selected));
       }
     }
+  }
+  if max > 0.0 {
+    // Rows fade into the list's edges, more gently than the music panel's lists.
+    cr.pop_group_to_source()?;
+    cr.mask(edge_mask(
+      f64::from(top),
+      f64::from(top + list_height),
+      offset,
+      max - offset,
+      20.0,
+      false,
+    ))?;
   }
   cr.restore()?;
   if max > 0.0 {

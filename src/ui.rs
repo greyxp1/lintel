@@ -69,6 +69,8 @@ const LRC_LINE_DURATION: f64 = 4.0;
 const LYRICS_BREAK_HEIGHT: i32 = 54;
 const RESULTS_Y: i32 = LIST_Y + 41;
 const RESULTS_ROW: i32 = 46;
+/// How far music lists fade into their edges, which is also the scroll that fully brings in a fade.
+const MUSIC_FADE: f64 = 28.0;
 const QUEUE_ROW: i32 = 42;
 const PLAYLIST_ROW: i32 = 42;
 const TRANSPORT_END: i32 = PANEL_Y + TRANSPORT_Y + 30;
@@ -3015,11 +3017,14 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   Ok(())
 }
 
-fn edge_mask(
+/// Fades content into both ends of `first..last` over `size` pixels. Each end strengthens as up to
+/// `size` pixels of content hide past it, so fades ease in with scrolling instead of popping on.
+pub(crate) fn edge_mask(
   first: f64,
   last: f64,
-  leading: bool,
-  trailing: bool,
+  leading: f64,
+  trailing: f64,
+  size: f64,
   horizontal: bool,
 ) -> cairo::LinearGradient {
   let mask = if horizontal {
@@ -3027,11 +3032,25 @@ fn edge_mask(
   } else {
     cairo::LinearGradient::new(0.0, first, 0.0, last)
   };
-  let fade = if horizontal { 16.0 } else { 48.0 };
-  mask.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, if leading { 0.0 } else { 1.0 });
-  mask.add_color_stop_rgba((fade / (last - first)).min(0.5), 0.0, 0.0, 0.0, 1.0);
-  mask.add_color_stop_rgba(1.0 - (fade / (last - first)).min(0.5), 0.0, 0.0, 0.0, 1.0);
-  mask.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, if trailing { 0.0 } else { 1.0 });
+  let length = last - first;
+  if !length.is_finite() || length <= 0.0 || !size.is_finite() || size <= 0.0 {
+    mask.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 1.0);
+    return mask;
+  }
+  let span = (size / length).min(0.5);
+  for (hidden, edge, inward) in [(leading, 0.0, span), (trailing, 1.0, -span)] {
+    let strength = if hidden.is_nan() {
+      0.0
+    } else {
+      (hidden / size).clamp(0.0, 1.0)
+    };
+    // A quadratic ease meets the content flat, leaving no visible band where the fade ends.
+    for step in 0..=4 {
+      let t = f64::from(step) / 4.0;
+      let alpha = 1.0 - strength * (1.0 - t) * (1.0 - t);
+      mask.add_color_stop_rgba(edge + inward * t, 0.0, 0.0, 0.0, alpha);
+    }
+  }
   mask
 }
 
@@ -3098,8 +3117,9 @@ fn marquee(
   cr.mask(edge_mask(
     f64::from(x),
     f64::from(x + width),
-    offset > 0.1,
-    true,
+    offset,
+    f64::INFINITY,
+    16.0,
     true,
   ))?;
   cr.restore()?;
@@ -3287,9 +3307,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   };
   let max = model.list_max();
   let offset = model.list_offset();
-  let fade_top = offset > 0.5;
-  let fade_bottom = offset < max - 0.5;
-  let fade = fade_top || fade_bottom;
+  let fade = max > 0.0;
   let top = if model.music_tab == MusicTab::Search {
     RESULTS_Y
   } else {
@@ -3584,8 +3602,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.mask(edge_mask(
       f64::from(top),
       f64::from(bottom),
-      fade_top,
-      fade_bottom,
+      offset,
+      max - offset,
+      MUSIC_FADE,
       false,
     ))?;
   }
@@ -3752,7 +3771,7 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
   );
   cr.clip();
   cr.push_group();
-  let fade_top = offset > 0.5;
+  let below = f64::from(heights.iter().sum::<i32>() - (LYRICS_BOTTOM - LYRICS_TOP)) - offset;
   for ((row_index, row), height) in rows.iter().copied().enumerate().zip(heights) {
     if y >= f64::from(LYRICS_BOTTOM) {
       break;
@@ -3879,8 +3898,9 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
   cr.mask(edge_mask(
     f64::from(LYRICS_TOP),
     f64::from(LYRICS_BOTTOM),
-    fade_top,
-    y >= f64::from(LYRICS_BOTTOM),
+    offset,
+    below,
+    MUSIC_FADE,
     false,
   ))?;
   cr.restore()?;
