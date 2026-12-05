@@ -12,6 +12,7 @@ use pango::{Alignment, EllipsizeMode, FontDescription, SCALE, Weight};
 use crate::audio::{Device, MusicChannel, Stream, StreamId, Volume};
 use crate::media::{Art, Bookmark, LyricLine, Lyrics, Playlist, QueueSong, Song, Track};
 use crate::recording::State as Recording;
+use crate::scroll::{Delta, Scroll};
 
 pub(crate) const TEXT: u32 = 0xcdd6f4;
 pub(crate) const DIM: u32 = 0xa6adc8;
@@ -68,11 +69,8 @@ const LRC_LINE_DURATION: f64 = 4.0;
 const LYRICS_BREAK_HEIGHT: i32 = 54;
 const RESULTS_Y: i32 = LIST_Y + 41;
 const RESULTS_ROW: i32 = 46;
-const SEARCH_ROWS: usize = ((SEARCH_END - RESULTS_Y) / RESULTS_ROW) as usize;
 const QUEUE_ROW: i32 = 42;
 const PLAYLIST_ROW: i32 = 42;
-const PLAYLIST_ROWS: usize = ((TAB_END - LIST_Y) / PLAYLIST_ROW) as usize;
-const QUEUE_ROWS: usize = ((TAB_END - LIST_Y) / QUEUE_ROW) as usize;
 const TRANSPORT_END: i32 = PANEL_Y + TRANSPORT_Y + 30;
 pub const CORNER_SIZE: i32 = 20;
 pub const PANEL_WIDTH: i32 = HEADER_WIDTH - 2 * WING;
@@ -82,6 +80,9 @@ const COVER: i32 = 204;
 
 const ROW_HEIGHT: i32 = 40;
 const VISIBLE_ROWS: usize = 6;
+const TRAY_TOP: i32 = PANEL_Y + 34;
+/// How far a wheel notch or arrow key scrolls lyrics, about one line.
+const LYRICS_STEP: f64 = 60.0;
 pub const POPUP_WIDTH: i32 = 340;
 pub const POPUP_HEIGHT: i32 = 136;
 const POPUP_GAP: i32 = 8;
@@ -328,7 +329,7 @@ fn lyric_rows(lines: &[LyricLine]) -> Vec<LyricRow> {
 
 struct PlaylistTarget {
   song: Song,
-  results_offset: usize,
+  results_scroll: Scroll,
   search_row: Option<usize>,
 }
 
@@ -528,9 +529,10 @@ pub struct Model {
   pub add_feedback: Option<String>,
   pub lyrics_id: String,
   pub lyrics_metadata: bool,
-  pub lyrics: Lyrics,
+  lyrics: Lyrics,
   lyrics_scrolled: bool,
-  lyric_hits: RefCell<Vec<(i32, i32, f64)>>,
+  /// Each painted lyric row's visible top and bottom, start time and row index.
+  lyric_hits: RefCell<Vec<(i32, i32, f64, usize)>>,
   pub lyrics_status: Option<String>,
   seek_preview: Option<(String, f64)>,
   pub pending_seek: Option<(String, f64)>,
@@ -564,6 +566,7 @@ pub struct Model {
   popup_pointer: Option<(f64, f64)>,
   popup_close_hover: Option<u32>,
   bar_pointer: Option<(f64, f64)>,
+  pub(crate) bar_scale: Cell<i32>,
   title_scroll: Cell<Option<Instant>>,
   row_scroll: Cell<Option<(usize, Instant)>>,
   title_animating: Cell<bool>,
@@ -579,7 +582,14 @@ pub struct Model {
   pub large_cover: Option<(String, Option<ImageSurface>)>,
   pub cover_accent: Option<u32>,
   pub picker: crate::picker::Picker,
-  offset: usize,
+  /// The open list's scroll position in pixels. While lyrics follow playback, it is instead the
+  /// distance they still ease by toward the followed line.
+  scroll: Scroll,
+  /// The visible top and bottom and the scroll offset of the list being painted in scrolled
+  /// coordinates, so hover follows the drawn rows and stays inside the list.
+  list_hover: Cell<Option<(i32, i32, f64)>>,
+  /// Row heights measured at the cached scale, invalidated when lyrics are replaced.
+  lyric_heights: RefCell<(u64, Vec<i32>)>,
   history_tab: NoticeSection,
   calendar_view: CalendarView,
   /// The browsed month or week relative to the current one, so the panel follows date changes.
@@ -587,12 +597,18 @@ pub struct Model {
   /// The day shown in the agenda, or today when unset.
   selected_day: Option<i32>,
   /// The week timeline's scroll position in pixels.
-  week_scroll: i32,
+  week_scroll: Scroll,
   pub(crate) calendar: crate::calendar::Update,
   pub recording: Recording,
 }
 
 impl Model {
+  pub fn set_lyrics(&mut self, lyrics: Lyrics) {
+    self.lyrics = lyrics;
+    *self.lyric_heights.get_mut() = Default::default();
+    self.lyric_hits.get_mut().clear();
+  }
+
   pub fn set_library(&mut self, pinned: &[Playlist], playlists: Vec<Playlist>) {
     self.signed_in = true;
     self.library_checked = true;
@@ -778,7 +794,7 @@ impl Model {
         .lyric_hits
         .borrow()
         .iter()
-        .any(|&(_, _, time)| time == start))
+        .any(|&(_, _, time, _)| time == start))
     .then_some(marker)
   }
 
@@ -863,10 +879,10 @@ impl Model {
     self.search_row = None;
     self.lyrics_scrolled = false;
     self.audio_hover = Default::default();
-    self.offset = 0;
+    self.scroll = Scroll::default();
     self.calendar_offset = 0;
     self.selected_day = None;
-    self.week_scroll = default_week_scroll();
+    self.week_scroll = Scroll::at(default_week_scroll());
     self.confirmation = None;
     self.cancel_pointer_drag();
   }
@@ -886,13 +902,21 @@ impl Model {
 
   fn close_playlist_picker(&mut self) -> Option<Song> {
     let target = self.playlist_target.take()?;
-    self.offset = target.results_offset;
+    self.scroll = target.results_scroll;
     self.search_row = target.search_row;
     Some(target.song)
   }
 
   fn hovering(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
-    inside(self.bar_pointer, x, y, w, h)
+    let pointer = match self.list_hover.get() {
+      Some((top, bottom, offset)) => self.bar_pointer.and_then(|(px, py)| {
+        (f64::from(top)..f64::from(bottom))
+          .contains(&py)
+          .then_some((px, py + offset))
+      }),
+      None => self.bar_pointer,
+    };
+    inside(pointer, x, y, w, h)
   }
 
   pub fn bar_hovered(&self) -> bool {
@@ -1032,8 +1056,8 @@ impl Model {
       date.year() * 12 + date.month() - now.year() * 12 - now.month()
     };
     self.calendar_view = view;
-    self.offset = 0;
-    self.week_scroll = default_week_scroll();
+    self.scroll = Scroll::default();
+    self.week_scroll = Scroll::at(default_week_scroll());
     self.sync_calendar(false)
   }
 
@@ -1142,20 +1166,20 @@ impl Model {
   /// Returns the hovered week event and the day it is shown on.
   fn week_hover(&self) -> Option<(&crate::calendar::Entry, i32)> {
     let (x, y) = self.bar_pointer?;
-    let hit = |item: &WeekItem, top: i32| {
+    let hit = |item: &WeekItem, top: f64| {
       item
         .entry
-        .filter(|_| inside(Some((x, y)), item.x, top + item.y, item.width, item.height))
+        .filter(|_| inside(Some((x, y - top)), item.x, item.y, item.width, item.height))
     };
     let top = self.week_grid_top();
     let found = if (top..top + WEEK_VIEW_HEIGHT).contains(&(y as i32)) {
-      let top = top - self.week_scroll;
+      let top = f64::from(top) - self.week_offset();
       self
         .week_blocks()
         .into_iter()
         .find_map(|item| Some((hit(&item, top)?, item.day)))
     } else {
-      (self.week_chips().0.into_iter()).find_map(|item| Some((hit(&item, 0)?, item.day)))
+      (self.week_chips().0.into_iter()).find_map(|item| Some((hit(&item, 0.0)?, item.day)))
     };
     found.map(|(index, day)| (&self.calendar.entries[index], day))
   }
@@ -1173,14 +1197,15 @@ impl Model {
       .then_some(Action::Calendar(start))
   }
 
-  pub fn scroll(&mut self, amount: f64, x: i32, y: i32) {
+  /// Scrolls the list under the pointer, returning whether it moved.
+  pub fn scroll(&mut self, delta: Delta, x: i32, y: i32) -> bool {
     if self.week_view() {
-      self.week_scroll =
-        (self.week_scroll + (amount * 2.0).round() as i32).clamp(0, WEEK_MAX_SCROLL);
-      return;
+      return self
+        .week_scroll
+        .scroll(delta, WEEK_WHEEL, f64::from(WEEK_MAX_SCROLL));
     }
     if self.lyrics_view() && !(LYRICS_TOP..LYRICS_BOTTOM).contains(&y) {
-      return;
+      return false;
     }
     if self.panel == Panel::Music
       && !(MUSIC_LEFT - 6..if self.lyrics_view() {
@@ -1190,38 +1215,185 @@ impl Model {
       })
         .contains(&x)
     {
-      return;
+      return false;
     }
-    if matches!(
+    if !matches!(
       self.panel,
       Panel::History | Panel::Tray | Panel::Music | Panel::Audio | Panel::Time
     ) {
-      if self.wide_music()
-        && self.music_tab == MusicTab::Lyrics
-        && !self.lyrics_scrolled
-        && let Some(marker) = self.lyric_marker()
-      {
-        let anchor = marker.row.saturating_sub(1);
-        if (amount < 0.0 && marker.row == 0)
-          || (amount > 0.0 && anchor + 1 >= lyric_rows(&self.lyrics.lines).len())
-        {
-          return;
+      return false;
+    }
+    if self.lyrics_view() {
+      let max = self.lyrics_max();
+      if !self.lyrics_scrolled && self.lyric_marker().is_some() {
+        // Manual scrolling starts from where the followed lyrics are shown, past either end too.
+        let shown = self.lyrics_offset();
+        if (delta.amount() < 0.0 && shown <= 0.0) || (delta.amount() > 0.0 && shown >= max) {
+          return false;
         }
-        self.offset = anchor;
+        self.scroll = Scroll::easing(shown, shown.clamp(0.0, max));
         self.lyrics_scrolled = true;
       }
-      let offset = if amount > 0.0 {
-        (self.offset + 1).min(self.max_offset())
-      } else {
-        self.offset.saturating_sub(1)
-      };
-      if self.panel == Panel::History && offset != self.offset {
-        self.mark_visible_notices_seen();
-      }
-      self.offset = offset;
-      self.search_row = self
-        .search_row
-        .filter(|row| (offset..offset + SEARCH_ROWS).contains(row));
+      return self.scroll.scroll(delta, LYRICS_STEP, max);
+    }
+    let (row, ..) = self.list_frame();
+    if !self.scroll.scroll(delta, f64::from(row), self.list_max()) {
+      return false;
+    }
+    if self.panel == Panel::History {
+      self.mark_visible_notices_seen();
+    }
+    let full = self.full_rows();
+    self.search_row = self.search_row.filter(|row| full.contains(row));
+    true
+  }
+
+  /// The open list's row pitch, the top of its first row and its visible height.
+  fn list_frame(&self) -> (i32, i32, i32) {
+    let rows = VISIBLE_ROWS as i32 * ROW_HEIGHT;
+    match self.panel {
+      Panel::Time => (AGENDA_ROW, AGENDA_Y, AGENDA_ROWS as i32 * AGENDA_ROW),
+      Panel::Music => match self.music_tab {
+        MusicTab::Playlists => (PLAYLIST_ROW, LIST_Y, TAB_END - LIST_Y),
+        MusicTab::Queue => (QUEUE_ROW, LIST_Y, TAB_END - LIST_Y),
+        MusicTab::Search | MusicTab::Lyrics => (RESULTS_ROW, RESULTS_Y, SEARCH_END - RESULTS_Y),
+      },
+      Panel::Audio => (ROW_HEIGHT, PANEL_Y + self.app_audio_y(), rows),
+      Panel::Tray => (ROW_HEIGHT, TRAY_TOP, rows),
+      Panel::History | Panel::None => (ROW_HEIGHT, HISTORY_TOP, rows),
+    }
+  }
+
+  /// The largest list offset, which shows the last row at the bottom of the list.
+  fn list_max(&self) -> f64 {
+    let (row, _, height) = self.list_frame();
+    (self.count() as f64 * f64::from(row) - f64::from(height)).max(0.0)
+  }
+
+  /// The list's shown offset in pixels.
+  fn list_offset(&self) -> f64 {
+    crate::scroll::snap(
+      self.scroll.offset(self.list_max()),
+      f64::from(self.bar_scale.get()),
+    )
+  }
+
+  /// The rows that overlap the list scrolled to `offset`.
+  fn list_rows(&self, offset: f64) -> std::ops::Range<usize> {
+    let (row, _, height) = self.list_frame();
+    let row = f64::from(row);
+    let first = ((offset / row).floor().max(0.0) as usize).min(self.count());
+    let end = (((offset + f64::from(height)) / row).ceil().max(0.0) as usize).min(self.count());
+    first..end.max(first)
+  }
+
+  /// The rows shown now and while scrolling to the target, which load their covers ahead.
+  fn passing_rows(&self) -> std::ops::Range<usize> {
+    let max = self.list_max();
+    let (shown, target) = (self.scroll.offset(max), self.scroll.target(max));
+    self.list_rows(shown.min(target)).start..self.list_rows(shown.max(target)).end
+  }
+
+  /// The rows wholly inside the list once it reaches its target.
+  fn full_rows(&self) -> std::ops::Range<usize> {
+    let (row, _, height) = self.list_frame();
+    let row = f64::from(row);
+    let target = self.scroll.target(self.list_max());
+    let first = (target / row).ceil() as usize;
+    let end = (((target + f64::from(height)) / row).floor() as usize).min(self.count());
+    first..end.max(first)
+  }
+
+  /// The row of the list at bar height `y`, as shown.
+  fn list_row_at(&self, y: i32) -> Option<usize> {
+    let (row, top, height) = self.list_frame();
+    if !(top..top + height).contains(&y) {
+      return None;
+    }
+    let index = ((f64::from(y - top) + self.list_offset()) / f64::from(row)).floor() as usize;
+    (index < self.count()).then_some(index)
+  }
+
+  /// Eases the list as little as possible to show `row` whole.
+  fn reveal_row(&mut self, row: usize) -> bool {
+    let (pitch, _, height) = self.list_frame();
+    let max = self.list_max();
+    let top = row as f64 * f64::from(pitch);
+    let target = self
+      .scroll
+      .target(max)
+      .min(top)
+      .max(top + f64::from(pitch - height));
+    self.scroll.ease_to(target, max)
+  }
+
+  /// The week timeline's shown offset in pixels.
+  fn week_offset(&self) -> f64 {
+    crate::scroll::snap(
+      self.week_scroll.offset(f64::from(WEEK_MAX_SCROLL)),
+      f64::from(self.bar_scale.get()),
+    )
+  }
+
+  /// Lyric row heights from the last paint, or none after lyrics are replaced.
+  fn lyric_heights(&self) -> Vec<i32> {
+    self.lyric_heights.borrow().1.clone()
+  }
+
+  /// The largest manual lyrics offset, which leaves the last row at the top.
+  fn lyrics_max(&self) -> f64 {
+    let heights = self.lyric_heights();
+    let total: i32 = heights.iter().sum();
+    f64::from(total - heights.last().copied().unwrap_or(0))
+  }
+
+  /// The offset that follows playback, before easing toward it.
+  fn follow_offset(&self) -> Option<f64> {
+    let marker = self.lyric_marker()?;
+    Some(follow_offset(
+      &self.lyric_heights(),
+      marker.row,
+      f64::from(marker.scroll_progress) / 1024.0,
+    ))
+  }
+
+  /// Where the lyrics are shown, in pixels from their first row's top to the top of the view.
+  fn lyrics_offset(&self) -> f64 {
+    match self.follow_offset().filter(|_| !self.lyrics_scrolled) {
+      Some(follow) => follow + self.scroll.offset(0.0),
+      None => self.scroll.offset(self.lyrics_max()),
+    }
+  }
+
+  /// Follows playback again from the shown lyrics, easing toward `follow` instead of jumping.
+  fn follow_lyrics_from(&mut self, follow: Option<f64>) {
+    let shown = self.lyrics_offset();
+    self.lyrics_scrolled = false;
+    // Lyrics without timing have nothing to follow, so they return to the top.
+    self.scroll = Scroll::easing(shown - follow.unwrap_or(0.0), 0.0);
+  }
+
+  /// Advances list scrolling to `now`, returning whether it moved.
+  pub fn step_scroll(&mut self, now: Instant) -> bool {
+    let max = if !self.lyrics_view() {
+      self.list_max()
+    } else if self.lyrics_scrolled || self.lyric_marker().is_none() {
+      self.lyrics_max()
+    } else {
+      0.0
+    };
+    let list = self.scroll.step(now, max);
+    self.week_scroll.step(now, f64::from(WEEK_MAX_SCROLL)) || list
+  }
+
+  /// The bar region list scrolling repaints, or `None` for the whole bar.
+  pub fn scroll_region(&self) -> Option<BarRegion> {
+    if self.panel != Panel::Music {
+      None
+    } else if self.lyrics_view() {
+      Some(BarRegion::Lyrics)
+    } else {
+      Some(BarRegion::MusicList)
     }
   }
 
@@ -1257,11 +1429,10 @@ impl Model {
       .map(|(index, _)| index)
   }
 
+  /// The active tab's notices overlapping the list.
   fn visible_history(&self) -> impl Iterator<Item = usize> {
-    self
-      .history_rows()
-      .skip(self.list_offset())
-      .take(VISIBLE_ROWS)
+    let rows = self.list_rows(self.list_offset());
+    self.history_rows().skip(rows.start).take(rows.len())
   }
 
   /// Whether the active tab has notices that `Clear` can remove.
@@ -1299,7 +1470,7 @@ impl Model {
     if section != self.history_tab {
       self.mark_visible_notices_seen();
       self.history_tab = section;
-      self.offset = 0;
+      self.scroll = Scroll::default();
     }
   }
 
@@ -1477,18 +1648,11 @@ impl Model {
     }
   }
 
-  pub fn visible_playlists(&self) -> impl Iterator<Item = &Playlist> {
-    self
-      .playlists
-      .iter()
-      .skip(self.list_offset())
-      .take(PLAYLIST_ROWS + 1)
-  }
-
-  fn visible_queue(&self) -> impl Iterator<Item = (usize, &QueueSong)> {
-    let first = self.track.queue_index + 1 + self.list_offset();
-    let end = self.track.queue_songs.len().min(first + QUEUE_ROWS + 1);
-    (first..end).map(|row| {
+  /// The queue songs in list `rows`, with their indices in the queue.
+  fn queue_songs(&self, rows: std::ops::Range<usize>) -> impl Iterator<Item = (usize, &QueueSong)> {
+    let first = self.track.queue_index + 1;
+    let end = self.track.queue_songs.len();
+    ((first + rows.start).min(end)..(first + rows.end).min(end)).map(|row| {
       let index = self
         .queue_drag
         .as_ref()
@@ -1504,32 +1668,32 @@ impl Model {
       .filter(|playlist| playlist.id.trim_start_matches("VL").starts_with("PL"))
   }
 
-  fn visible_results(&self) -> impl Iterator<Item = &Song> {
-    self
-      .search_results
-      .iter()
-      .skip(self.list_offset())
-      .take(SEARCH_ROWS + 1)
-  }
-
   pub fn visible_cover_urls(&self) -> Vec<&str> {
+    let rows = self.passing_rows();
+    let (skip, take) = (rows.start, rows.len());
     match self.music_tab {
       MusicTab::Playlists => self
-        .visible_playlists()
+        .playlists
+        .iter()
+        .skip(skip)
+        .take(take)
         .map(|list| list.art.as_str())
         .collect(),
       MusicTab::Queue => self
-        .visible_queue()
+        .queue_songs(rows)
         .map(|(_, song)| song.art.as_str())
         .collect(),
       MusicTab::Search if self.playlist_target.is_some() => self
         .playlist_targets()
-        .skip(self.list_offset())
-        .take(SEARCH_ROWS + 1)
+        .skip(skip)
+        .take(take)
         .map(|list| list.art.as_str())
         .collect(),
       MusicTab::Search => self
-        .visible_results()
+        .search_results
+        .iter()
+        .skip(skip)
+        .take(take)
         .map(|song| song.art.as_str())
         .collect(),
       MusicTab::Lyrics => Vec::new(),
@@ -1609,29 +1773,6 @@ impl Model {
     self.bar_visible = self.panel != Panel::None || self.bar_grabbed;
   }
 
-  fn visible_list_rows(&self) -> usize {
-    if self.panel == Panel::Time {
-      AGENDA_ROWS
-    } else if self.panel == Panel::Music {
-      match self.music_tab {
-        MusicTab::Playlists => PLAYLIST_ROWS,
-        MusicTab::Queue => QUEUE_ROWS,
-        MusicTab::Search => SEARCH_ROWS,
-        MusicTab::Lyrics => 1,
-      }
-    } else {
-      VISIBLE_ROWS
-    }
-  }
-
-  fn max_offset(&self) -> usize {
-    self.count().saturating_sub(self.visible_list_rows())
-  }
-
-  fn list_offset(&self) -> usize {
-    self.offset.min(self.max_offset())
-  }
-
   pub fn can_remove_song(&self) -> bool {
     self.signed_in
       && !self.playlist_busy
@@ -1682,7 +1823,7 @@ impl Model {
 
   pub fn reset_music_scroll(&mut self) {
     self.lyrics_scrolled = false;
-    self.offset = 0;
+    self.scroll = Scroll::default();
   }
 
   pub fn clear_search_focus(&mut self) {
@@ -1707,7 +1848,7 @@ impl Model {
     self.search_results.clear();
     self.search_status = None;
     self.add_feedback = None;
-    self.offset = 0;
+    self.scroll = Scroll::default();
     self.search_pending =
       (!self.search_query.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(250));
   }
@@ -1730,24 +1871,23 @@ impl Model {
     if self.panel == Panel::None || self.confirmation.is_some() {
       return false;
     }
+    let steps = Delta::Steps(if down { 1.0 } else { -1.0 });
     if self.week_view() {
-      let previous = self.week_scroll;
-      self.week_scroll =
-        (previous + if down { WEEK_HOUR } else { -WEEK_HOUR }).clamp(0, WEEK_MAX_SCROLL);
-      return previous != self.week_scroll;
+      return self
+        .week_scroll
+        .scroll(steps, f64::from(WEEK_HOUR), f64::from(WEEK_MAX_SCROLL));
     }
-    let previous = (self.offset, self.search_row, self.lyrics_scrolled);
-    if !self.move_search_focus(down) {
-      self.scroll(if down { 1.0 } else { -1.0 }, MUSIC_LEFT, LYRICS_TOP);
+    if self.wide_music() && self.music_tab == MusicTab::Search {
+      return self.move_search_focus(down);
     }
-    previous != (self.offset, self.search_row, self.lyrics_scrolled)
+    self.scroll(steps, MUSIC_LEFT, LYRICS_TOP)
   }
 
   pub fn follow_lyrics(&mut self) -> bool {
     if !self.lyrics_view() {
       return false;
     }
-    self.reset_music_scroll();
+    self.follow_lyrics_from(self.follow_offset());
     true
   }
 
@@ -1760,13 +1900,12 @@ impl Model {
     )
   }
 
-  pub fn move_search_focus(&mut self, down: bool) -> bool {
-    if !self.wide_music() || self.music_tab != MusicTab::Search || self.confirmation.is_some() {
-      return false;
-    }
+  /// Moves the search focus a row and eases it into view, returning whether either changed.
+  fn move_search_focus(&mut self, down: bool) -> bool {
     let count = self.count();
+    let previous = self.search_row;
     self.search_row = (count > 0).then(|| {
-      self.search_row.map_or(self.list_offset(), |row| {
+      self.search_row.map_or(self.full_rows().start, |row| {
         if down {
           (row + 1).min(count - 1)
         } else {
@@ -1774,12 +1913,8 @@ impl Model {
         }
       })
     });
-    if let Some(row) = self.search_row {
-      self.offset = self
-        .offset
-        .clamp((row + 1).saturating_sub(SEARCH_ROWS), row);
-    }
-    true
+    let revealed = self.search_row.is_some_and(|row| self.reveal_row(row));
+    revealed || previous != self.search_row
   }
 
   pub fn activate_search_focus(&mut self, add: bool) -> Option<Action> {
@@ -1787,7 +1922,10 @@ impl Model {
     if self.music_tab != MusicTab::Search || !self.wide_music() || self.confirmation.is_some() {
       return None;
     }
-    let y = RESULTS_Y + (row.checked_sub(self.list_offset())? as i32) * RESULTS_ROW + 12;
+    // The click lands on the row where the scroll is heading.
+    let target = self.scroll.target(self.list_max());
+    self.scroll = Scroll::at(target);
+    let y = RESULTS_Y + (row as f64 * f64::from(RESULTS_ROW) - target).round() as i32 + 12;
     let x = if add && self.playlist_target.is_none() {
       SAVE_X + 4
     } else {
@@ -1809,10 +1947,8 @@ impl Model {
       let start = self.track.queue_index + 1;
       let end = self.track.queue.len().saturating_sub(1);
       if start <= end {
-        let row = (y - LIST_Y)
-          .div_euclid(QUEUE_ROW)
-          .clamp(0, (TAB_END - LIST_Y - 1) / QUEUE_ROW);
-        let next = (start + offset + row as usize).min(end);
+        let y = f64::from(y.clamp(LIST_Y, TAB_END - 1) - LIST_Y) + offset;
+        let next = (start + (y / f64::from(QUEUE_ROW)) as usize).min(end);
         return std::mem::replace(&mut drag.to, next) != next;
       }
     }
@@ -1922,19 +2058,13 @@ impl Model {
           .music_slider(channel)
           .and_then(|(slider, _)| slider.pick(x, right || audio_button_hit(pointer, index)));
       }
-      let app_audio_y = self.app_audio_y();
-      let y = y - PANEL_Y;
-      return match y {
+      return match y - PANEL_Y {
         34..=68 => Slider::Device(Device::Output).pick(x, right),
         69..=103 => Slider::Device(Device::Input).pick(x, right),
-        y if y >= app_audio_y && (right || x >= SLIDER_X) => {
-          let row = self.offset.min(self.count().saturating_sub(VISIBLE_ROWS))
-            + ((y - app_audio_y) / ROW_HEIGHT) as usize;
-          self
-            .app_streams()
-            .nth(row)
-            .and_then(|stream| Slider::Stream(stream.id).pick(x, right))
-        }
+        _ if right || x >= SLIDER_X => self
+          .app_streams()
+          .nth(self.list_row_at(y)?)
+          .and_then(|stream| Slider::Stream(stream.id).pick(x, right)),
         _ => None,
       };
     }
@@ -2034,6 +2164,12 @@ impl Model {
         return self.music_tab_shortcut(((x - TAB_START) / MUSIC_TAB_WIDTH) as usize);
       }
       if self.lyrics_view() {
+        let line = self
+          .lyric_hits
+          .borrow()
+          .iter()
+          .copied()
+          .find(|(top, bottom, ..)| (*top..*bottom).contains(&y));
         if self.lyrics_scrolled
           && self.lyric_marker().is_some()
           && inside(
@@ -2044,16 +2180,18 @@ impl Model {
             MUSIC_TAB_HEIGHT,
           )
         {
-          self.lyrics_scrolled = false;
+          self.follow_lyrics_from(self.follow_offset());
         } else if self.track.duration > 0.0
           && (LYRICS_LEFT..LYRICS_LEFT + LYRICS_WIDTH).contains(&x)
-          && let Some((_, _, start)) = self
-            .lyric_hits
-            .borrow()
-            .iter()
-            .find(|(top, bottom, _)| (*top..*bottom).contains(&y))
+          && let Some((_, _, start, row)) = line
         {
-          self.lyrics_scrolled = false;
+          // The seek starts the line's arrival at the anchor while playing.
+          let arrival = if self.track.progressing_since.is_some() {
+            0.0
+          } else {
+            1.0
+          };
+          self.follow_lyrics_from(Some(follow_offset(&self.lyric_heights(), row, arrival)));
           return Some(Action::Seek(start.clamp(0.0, self.track.duration)));
         }
         return None;
@@ -2061,26 +2199,21 @@ impl Model {
       if (MUSIC_LEFT - 4..PLAYER_X).contains(&x) && (LIST_Y..TAB_END).contains(&y) {
         match self.music_tab {
           MusicTab::Playlists if !self.playlist_busy => {
-            let row = ((y - LIST_Y) / PLAYLIST_ROW) as usize;
-            if row <= PLAYLIST_ROWS {
-              return self
-                .playlists
-                .get(self.list_offset() + row)
-                .filter(|playlist| {
-                  self
-                    .selected_playlist
-                    .as_ref()
-                    .is_none_or(|active| active.id != playlist.id)
-                })
-                .cloned()
-                .map(Action::Play);
-            }
+            return self
+              .playlists
+              .get(self.list_row_at(y)?)
+              .filter(|playlist| {
+                self
+                  .selected_playlist
+                  .as_ref()
+                  .is_none_or(|active| active.id != playlist.id)
+              })
+              .cloned()
+              .map(Action::Play);
           }
           MusicTab::Queue => {
-            let row = ((y - LIST_Y) / QUEUE_ROW) as usize;
-            let index = self.track.queue_index + 1 + self.list_offset() + row;
-            if row <= QUEUE_ROWS
-              && index < self.track.queue.len()
+            let index = self.track.queue_index + 1 + self.list_row_at(y)?;
+            if index < self.track.queue.len()
               && !self.queue_drag.as_ref().is_some_and(|drag| drag.submitted)
             {
               self.queue_drag = Some(QueueDrag {
@@ -2097,21 +2230,17 @@ impl Model {
               self.dismiss_confirmation();
               return Some(Action::SmallCovers);
             }
-            if !self.adding_song && (RESULTS_Y..SEARCH_END).contains(&y) {
-              let row = ((y - RESULTS_Y) / RESULTS_ROW) as usize;
-              let playlist = self
-                .playlist_targets()
-                .nth(self.list_offset() + row)?
-                .clone();
+            if !self.adding_song {
+              let playlist = self.playlist_targets().nth(self.list_row_at(y)?)?.clone();
               let song = self.close_playlist_picker()?;
               return Some(Action::AddSong(playlist, song));
             }
           }
           MusicTab::Search if (RESULTS_Y..SEARCH_END).contains(&y) => {
-            let row = ((y - RESULTS_Y) / RESULTS_ROW) as usize;
-            let song = self.search_results.get(self.list_offset() + row)?.clone();
+            let row = self.list_row_at(y)?;
+            let song = self.search_results.get(row)?.clone();
             if inside(
-              Some((x.into(), y.into())),
+              Some((x.into(), f64::from(y) + self.list_offset())),
               SAVE_X,
               RESULTS_Y + row as i32 * RESULTS_ROW + 6,
               SAVE_WIDTH,
@@ -2120,12 +2249,12 @@ impl Model {
               if !self.adding_song {
                 self.playlist_target = Some(PlaylistTarget {
                   song,
-                  results_offset: self.offset,
+                  results_scroll: self.scroll,
                   search_row: self.search_row,
                 });
                 self.search_row = None;
                 self.add_feedback = None;
-                self.offset = 0;
+                self.scroll = Scroll::default();
                 return Some(Action::SmallCovers);
               }
             } else if !self.playlist_busy {
@@ -2164,11 +2293,7 @@ impl Model {
             && !right;
           return clear.then_some(Action::ClearNotifications(self.history_tab));
         }
-        let row = y - HISTORY_TOP;
-        if row < 0 {
-          return None;
-        }
-        let index = self.visible_history().nth((row / ROW_HEIGHT) as usize)?;
+        let index = self.history_rows().nth(self.list_row_at(y)?)?;
         let notice = &mut self.notices[index];
         let end = PANEL_X + PANEL_WIDTH - 36 + POPUP_CLOSE_SIZE;
         let close = right || (end - POPUP_CLOSE_SIZE..end).contains(&x);
@@ -2212,7 +2337,7 @@ impl Model {
         {
           let day = start + (y - CALENDAR_Y) / CALENDAR_ROW * 7 + (x - CALENDAR_X) / CALENDAR_CELL;
           self.selected_day = Some(day);
-          self.offset = 0;
+          self.scroll = Scroll::default();
           // Days from the adjacent months also browse to their month.
           if day < crate::calendar::local_day(&first)? {
             -1
@@ -2228,13 +2353,7 @@ impl Model {
         self.sync_calendar(false)
       }
       Panel::Tray => {
-        let row = y - PANEL_Y - 34;
-        if row < 0 {
-          return None;
-        }
-        let item = self
-          .trays
-          .get(self.list_offset() + (row / ROW_HEIGHT) as usize)?;
+        let item = self.trays.get(self.list_row_at(y)?)?;
         Some(Action::Tray(
           item.address.clone(),
           if right || item.menu_only {
@@ -2280,6 +2399,8 @@ const WEEK_HOUR: i32 = 46;
 /// The timeline shows whole hours, so it opens and ends on an hour line.
 const WEEK_VIEW_HEIGHT: i32 = 7 * WEEK_HOUR;
 const WEEK_MAX_SCROLL: i32 = 24 * WEEK_HOUR - WEEK_VIEW_HEIGHT;
+/// How far a wheel notch scrolls the week timeline.
+const WEEK_WHEEL: f64 = 30.0;
 const WEEK_FOOTER: i32 = 10;
 /// Hour labels sit centered on their line and fade over this distance at the timeline's edges.
 const WEEK_LABEL_FADE: i32 = 7;
@@ -2312,9 +2433,46 @@ struct WeekItem {
 }
 
 /// Opens the week timeline at 07:00, or at the current hour when that is later.
-fn default_week_scroll() -> i32 {
+fn default_week_scroll() -> f64 {
   let hour = DateTime::now_local().map_or(0, |now| now.hour());
-  (hour.max(7) * WEEK_HOUR).min(WEEK_MAX_SCROLL)
+  f64::from((hour.max(7) * WEEK_HOUR).min(WEEK_MAX_SCROLL))
+}
+
+/// The lyrics offset that brings `row` to the follow anchor, `arrival` of the way through easing
+/// in from the row above.
+fn follow_offset(heights: &[i32], row: usize, arrival: f64) -> f64 {
+  let above: i32 = heights.iter().take(row).sum();
+  let anchor = f64::from((LYRICS_BOTTOM - LYRICS_TOP) * 35 / 100);
+  let remaining = match row.checked_sub(1).and_then(|row| heights.get(row)) {
+    Some(&height) => (1.0 - arrival * arrival * (3.0 - 2.0 * arrival)) * f64::from(height),
+    None => 0.0,
+  };
+  f64::from(above) - anchor - remaining
+}
+
+/// Paints the open list's rows inside `clip`, in list coordinates scrolled by its offset so rows
+/// sit at their unscrolled positions and hover follows them.
+fn paint_scrolled(
+  cr: &Context,
+  model: &Model,
+  (x, y, width, height): (i32, i32, i32, i32),
+  paint: impl FnOnce(std::ops::Range<usize>) -> cairo::Result<()>,
+) -> cairo::Result<()> {
+  let offset = model.list_offset();
+  cr.save()?;
+  cr.rectangle(
+    f64::from(x),
+    f64::from(y),
+    f64::from(width),
+    f64::from(height),
+  );
+  cr.clip();
+  cr.translate(0.0, -offset);
+  model.list_hover.set(Some((y, y + height, offset)));
+  let result = paint(model.list_rows(offset));
+  model.list_hover.set(None);
+  cr.restore()?;
+  result
 }
 
 /// Places one cluster of overlapping events side by side in their day's column.
@@ -2959,7 +3117,7 @@ fn row_title(
 ) -> cairo::Result<()> {
   let hovered = model.hovering(MUSIC_LEFT - 4, row_top, PLAYER_X - MUSIC_LEFT, row_height);
   let started = hovered.then(|| {
-    let key = model.list_offset() + ((row_top - LIST_Y).max(0) as usize);
+    let key = (row_top - LIST_Y).max(0) as usize;
     let start = model
       .row_scroll
       .get()
@@ -3127,14 +3285,17 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   } else {
     TAB_END
   };
-  let fade_top = model.list_offset() > 0;
-  let fade_bottom = model.count() > model.list_offset() + model.visible_list_rows();
+  let max = model.list_max();
+  let offset = model.list_offset();
+  let fade_top = offset > 0.5;
+  let fade_bottom = offset < max - 0.5;
   let fade = fade_top || fade_bottom;
   let top = if model.music_tab == MusicTab::Search {
     RESULTS_Y
   } else {
     LIST_Y
   };
+  let rows_clip = (left - 4, top, PLAYER_X - left + 4, bottom - top);
   model.row_animating.set(false);
   cr.save()?;
   cr.rectangle(
@@ -3148,9 +3309,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.push_group();
   }
   let search_highlight = |row, y| -> cairo::Result<()> {
-    if model.search_row == Some(model.list_offset() + row)
-      || model.hovering(left - 4, y, width + 4, RESULTS_ROW - 2)
-    {
+    if model.search_row == Some(row) || model.hovering(left - 4, y, width + 4, RESULTS_ROW - 2) {
       fill_round(
         cr,
         (left - 4, y, width + 4, RESULTS_ROW - 2),
@@ -3174,40 +3333,49 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           Left,
         );
       }
-      for (row, list) in model.visible_playlists().enumerate() {
-        let y = LIST_Y + row as i32 * PLAYLIST_ROW;
-        let selected = model.loading_playlist.as_ref().map_or_else(
-          || {
-            model
-              .selected_playlist
-              .as_ref()
-              .is_some_and(|active| active.id == list.id)
-          },
-          |loading| loading == &list.id,
-        );
-        let hovered = model.hovering(left - 4, y, width + 4, PLAYLIST_ROW - 3);
-        if selected || hovered {
-          fill_round(
+      paint_scrolled(cr, model, rows_clip, |rows| {
+        for (row, list) in model
+          .playlists
+          .iter()
+          .enumerate()
+          .skip(rows.start)
+          .take(rows.len())
+        {
+          let y = LIST_Y + row as i32 * PLAYLIST_ROW;
+          let selected = model.loading_playlist.as_ref().map_or_else(
+            || {
+              model
+                .selected_playlist
+                .as_ref()
+                .is_some_and(|active| active.id == list.id)
+            },
+            |loading| loading == &list.id,
+          );
+          let hovered = model.hovering(left - 4, y, width + 4, PLAYLIST_ROW - 3);
+          if selected || hovered {
+            fill_round(
+              cr,
+              (left - 4, y, width + 4, PLAYLIST_ROW - 3),
+              7.0,
+              model.music_accent(),
+              if hovered { 0.23 } else { 0.16 },
+            )?;
+          }
+          let cover = model.small_covers.get(&list.art).and_then(Option::as_ref);
+          picture(cr, cover, left, y + 3, 30, "♪")?;
+          color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
+          row_title(
             cr,
-            (left - 4, y, width + 4, PLAYLIST_ROW - 3),
-            7.0,
-            model.music_accent(),
-            if hovered { 0.23 } else { 0.16 },
+            model,
+            &list.name,
+            (left + 36, y + 9, width - 36),
+            y,
+            PLAYLIST_ROW,
+            Normal,
           )?;
         }
-        let cover = model.small_covers.get(&list.art).and_then(Option::as_ref);
-        picture(cr, cover, left, y + 3, 30, "♪")?;
-        color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
-        row_title(
-          cr,
-          model,
-          &list.name,
-          (left + 36, y + 9, width - 36),
-          y,
-          PLAYLIST_ROW,
-          Normal,
-        )?;
-      }
+        Ok(())
+      })?;
     }
     MusicTab::Queue => {
       if model.count() == 0 {
@@ -3221,34 +3389,37 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           Left,
         );
       }
-      for (row, (index, song)) in model.visible_queue().enumerate() {
-        let y = LIST_Y + row as i32 * QUEUE_ROW;
-        let dragged = model
-          .queue_drag
-          .as_ref()
-          .is_some_and(|drag| drag.from == index);
-        if dragged || model.hovering(left - 4, y, width + 4, QUEUE_ROW - 2) {
-          fill_round(
+      paint_scrolled(cr, model, rows_clip, |rows| {
+        for (row, (index, song)) in rows.clone().zip(model.queue_songs(rows)) {
+          let y = LIST_Y + row as i32 * QUEUE_ROW;
+          let dragged = model
+            .queue_drag
+            .as_ref()
+            .is_some_and(|drag| drag.from == index);
+          if dragged || model.hovering(left - 4, y, width + 4, QUEUE_ROW - 2) {
+            fill_round(
+              cr,
+              (left - 4, y, width + 4, QUEUE_ROW - 2),
+              6.0,
+              model.music_accent(),
+              if dragged { 0.29 } else { 0.17 },
+            )?;
+          }
+          let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
+          picture(cr, cover, left, y + 2, 26, "♪")?;
+          color(cr, TEXT, 1.0);
+          row_title(
             cr,
-            (left - 4, y, width + 4, QUEUE_ROW - 2),
-            6.0,
-            model.music_accent(),
-            if dragged { 0.29 } else { 0.17 },
+            model,
+            &song.title,
+            (left + 32, y + 7, width - 32),
+            y,
+            QUEUE_ROW,
+            Normal,
           )?;
         }
-        let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
-        picture(cr, cover, left, y + 2, 26, "♪")?;
-        color(cr, TEXT, 1.0);
-        row_title(
-          cr,
-          model,
-          &song.title,
-          (left + 32, y + 7, width - 32),
-          y,
-          QUEUE_ROW,
-          Normal,
-        )?;
-      }
+        Ok(())
+      })?;
     }
     MusicTab::Lyrics => unreachable!(),
     MusicTab::Search if let Some(target) = &model.playlist_target => {
@@ -3278,32 +3449,35 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         Normal,
         Left,
       );
-      for (row, list) in model
-        .playlist_targets()
-        .skip(model.list_offset())
-        .take(SEARCH_ROWS + 1)
-        .enumerate()
-      {
-        let y = RESULTS_Y + row as i32 * RESULTS_ROW;
-        search_highlight(row, y)?;
-        picture(
-          cr,
-          model.small_covers.get(&list.art).and_then(Option::as_ref),
-          left,
-          y + 3,
-          28,
-          "♪",
-        )?;
-        color(cr, TEXT, 1.0);
-        label(
-          cr,
-          &list.name,
-          (left + 38, y + 7, width - 38),
-          14,
-          Normal,
-          Left,
-        );
-      }
+      paint_scrolled(cr, model, rows_clip, |rows| {
+        for (row, list) in model
+          .playlist_targets()
+          .enumerate()
+          .skip(rows.start)
+          .take(rows.len())
+        {
+          let y = RESULTS_Y + row as i32 * RESULTS_ROW;
+          search_highlight(row, y)?;
+          picture(
+            cr,
+            model.small_covers.get(&list.art).and_then(Option::as_ref),
+            left,
+            y + 3,
+            28,
+            "♪",
+          )?;
+          color(cr, TEXT, 1.0);
+          label(
+            cr,
+            &list.name,
+            (left + 38, y + 7, width - 38),
+            14,
+            Normal,
+            Left,
+          );
+        }
+        Ok(())
+      })?;
       if model.count() == 0 {
         color(cr, DIM, 1.0);
         label(
@@ -3322,59 +3496,68 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         color(cr, DIM, 1.0);
         label(cr, status, (left, RESULTS_Y, width), 11, Normal, Left);
       }
-      for (row, song) in model.visible_results().enumerate() {
-        let y = RESULTS_Y + row as i32 * RESULTS_ROW;
-        search_highlight(row, y)?;
-        let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
-        picture(cr, cover, left, y + 5, 32, "♪")?;
-        color(cr, TEXT, 1.0);
-        row_title(
-          cr,
-          model,
-          &song.title,
-          (left + 39, y + 4, SAVE_X - left - 46),
-          y,
-          RESULTS_ROW,
-          Semibold,
-        )?;
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          &song.artist,
-          (left + 39, y + 23, SAVE_X - left - 46),
-          11,
-          Normal,
-          Left,
-        );
-        let hovered = model.hovering(SAVE_X, y + 6, SAVE_WIDTH, 30);
-        let alpha = if model.adding_song {
-          0.08
-        } else if hovered {
-          0.26
-        } else {
-          0.13
-        };
-        color(cr, model.music_accent(), alpha);
-        round(cr, SAVE_X, y + 6, SAVE_WIDTH, 30, 7.0);
-        cr.fill()?;
-        color(
-          cr,
-          if model.adding_song {
-            DIM
+      paint_scrolled(cr, model, rows_clip, |rows| {
+        for (row, song) in model
+          .search_results
+          .iter()
+          .enumerate()
+          .skip(rows.start)
+          .take(rows.len())
+        {
+          let y = RESULTS_Y + row as i32 * RESULTS_ROW;
+          search_highlight(row, y)?;
+          let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
+          picture(cr, cover, left, y + 5, 32, "♪")?;
+          color(cr, TEXT, 1.0);
+          row_title(
+            cr,
+            model,
+            &song.title,
+            (left + 39, y + 4, SAVE_X - left - 46),
+            y,
+            RESULTS_ROW,
+            Semibold,
+          )?;
+          color(cr, DIM, 1.0);
+          label(
+            cr,
+            &song.artist,
+            (left + 39, y + 23, SAVE_X - left - 46),
+            11,
+            Normal,
+            Left,
+          );
+          let hovered = model.hovering(SAVE_X, y + 6, SAVE_WIDTH, 30);
+          let alpha = if model.adding_song {
+            0.08
+          } else if hovered {
+            0.26
           } else {
-            model.music_accent()
-          },
-          1.0,
-        );
-        label(
-          cr,
-          "+ Add",
-          (SAVE_X, y + 12, SAVE_WIDTH),
-          12,
-          Semibold,
-          Center,
-        );
-      }
+            0.13
+          };
+          color(cr, model.music_accent(), alpha);
+          round(cr, SAVE_X, y + 6, SAVE_WIDTH, 30, 7.0);
+          cr.fill()?;
+          color(
+            cr,
+            if model.adding_song {
+              DIM
+            } else {
+              model.music_accent()
+            },
+            1.0,
+          );
+          label(
+            cr,
+            "+ Add",
+            (SAVE_X, y + 12, SAVE_WIDTH),
+            12,
+            Semibold,
+            Center,
+          );
+        }
+        Ok(())
+      })?;
     }
   }
   if fade {
@@ -3444,13 +3627,19 @@ fn lyric_layout(cr: &Context, text: &str) -> pango::Layout {
     if cache.len() >= 24 {
       cache.clear();
     }
-    let layout = text_layout(cr, text, 29, Semibold);
-    layout.set_width(LYRICS_WIDTH * SCALE);
-    layout.set_alignment(Center);
-    layout.set_wrap(pango::WrapMode::WordChar);
+    let layout = new_lyric_layout(cr, text);
     cache.insert(key, layout.clone());
     layout
   })
+}
+
+/// A lyric line layout outside the cache, for measuring every line without evicting shown ones.
+fn new_lyric_layout(cr: &Context, text: &str) -> pango::Layout {
+  let layout = text_layout(cr, text, 29, Semibold);
+  layout.set_width(LYRICS_WIDTH * SCALE);
+  layout.set_alignment(Center);
+  layout.set_wrap(pango::WrapMode::WordChar);
+  layout
 }
 
 fn paint_music_note(cr: &Context, x: f64, y: f64, size: f64) -> cairo::Result<()> {
@@ -3531,32 +3720,28 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
   let marker = model.lyric_marker();
   let current = marker.map(|marker| marker.row);
   let follow = current.is_some() && !model.lyrics_scrolled;
-  let row_height = |row: LyricRow| match row {
-    LyricRow::Break { .. } => LYRICS_BREAK_HEIGHT,
-    LyricRow::Line(index) => {
-      lyric_layout(cr, &model.lyrics.lines[index].text)
-        .pixel_size()
-        .1
-        + 20
+  let heights = {
+    let scale = cr.matrix().xx().to_bits();
+    let mut cache = model.lyric_heights.borrow_mut();
+    if cache.0 != scale || cache.1.len() != rows.len() {
+      let heights = rows
+        .iter()
+        .map(|row| match *row {
+          LyricRow::Break { .. } => LYRICS_BREAK_HEIGHT,
+          LyricRow::Line(index) => {
+            new_lyric_layout(cr, &model.lyrics.lines[index].text)
+              .pixel_size()
+              .1
+              + 20
+          }
+        })
+        .collect();
+      *cache = (scale, heights);
     }
+    cache.1.clone()
   };
-  let (offset, mut y) = if let Some(marker) = marker.filter(|_| follow) {
-    let anchor = LYRICS_TOP + (LYRICS_BOTTOM - LYRICS_TOP) * 35 / 100;
-    let mut offset = marker.row;
-    let mut y = f64::from(anchor);
-    if offset > 0 {
-      let t = f64::from(marker.scroll_progress) / 1024.0;
-      let remaining = 1.0 - t * t * (3.0 - 2.0 * t);
-      y += remaining * f64::from(row_height(rows[offset - 1]));
-    }
-    while offset > 0 && y > f64::from(LYRICS_TOP) {
-      offset -= 1;
-      y -= f64::from(row_height(rows[offset]));
-    }
-    (offset, y)
-  } else {
-    (model.offset.min(rows.len()), f64::from(LYRICS_TOP))
-  };
+  let offset = crate::scroll::snap(model.lyrics_offset(), cr.matrix().yy());
+  let mut y = f64::from(LYRICS_TOP) - offset;
   let elapsed = model.playback_position();
   cr.save()?;
   cr.rectangle(
@@ -3567,13 +3752,16 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
   );
   cr.clip();
   cr.push_group();
-  let fade_top = offset > 0 || y < f64::from(LYRICS_TOP);
-  for (row_index, row) in rows.iter().copied().enumerate().skip(offset) {
+  let fade_top = offset > 0.5;
+  for ((row_index, row), height) in rows.iter().copied().enumerate().zip(heights) {
     if y >= f64::from(LYRICS_BOTTOM) {
       break;
     }
+    if y + f64::from(height) <= f64::from(LYRICS_TOP) {
+      y += f64::from(height);
+      continue;
+    }
     let active = marker.filter(|marker| marker.row == row_index);
-    let height = row_height(row);
     let top = y.floor() as i32;
     let bottom = (y + f64::from(height)).ceil() as i32;
     let hovered = current.is_some()
@@ -3613,7 +3801,12 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
           }
         }
         if bottom > LYRICS_TOP {
-          hits.push((top.max(LYRICS_TOP), bottom.min(LYRICS_BOTTOM), start));
+          hits.push((
+            top.max(LYRICS_TOP),
+            bottom.min(LYRICS_BOTTOM),
+            start,
+            row_index,
+          ));
         }
       }
       LyricRow::Line(index) => {
@@ -3671,7 +3864,12 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
         if let Some(start) = line.start
           && bottom > LYRICS_TOP
         {
-          hits.push((top.max(LYRICS_TOP), bottom.min(LYRICS_BOTTOM), start));
+          hits.push((
+            top.max(LYRICS_TOP),
+            bottom.min(LYRICS_BOTTOM),
+            start,
+            row_index,
+          ));
         }
       }
     }
@@ -4058,55 +4256,62 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       Semibold,
       Left,
     );
-    let offset = model.offset.min(model.count().saturating_sub(VISIBLE_ROWS));
-    for (row, stream) in model
-      .app_streams()
-      .skip(offset)
-      .take(VISIBLE_ROWS)
-      .enumerate()
-    {
-      let y = app_top + row as i32 * ROW_HEIGHT;
-      let icon = model.icons.get(&stream.icon).and_then(Option::as_ref);
-      let initial = stream
-        .name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
-      picture(cr, icon, left, y + 8, 23, &initial)?;
-      color(cr, TEXT, 1.0);
-      label(
-        cr,
-        &stream.name,
-        (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
-        13,
-        Normal,
-        Left,
-      );
-      color(cr, DIM, 1.0);
-      label(
-        cr,
-        if stream.id.recording {
-          "Microphone"
-        } else {
-          "Playback"
-        },
-        (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
-        10,
-        Normal,
-        Left,
-      );
-      draw_volume(
-        cr,
-        y + 15,
-        Slider::Stream(stream.id),
-        model
-          .volume(Slider::Stream(stream.id), Some(stream.volume))
-          .as_ref(),
-      )?;
-    }
-    return Ok(());
+    let clip = (
+      PANEL_X,
+      app_top,
+      PANEL_WIDTH,
+      VISIBLE_ROWS as i32 * ROW_HEIGHT,
+    );
+    return paint_scrolled(cr, model, clip, |rows| {
+      for (row, stream) in model
+        .app_streams()
+        .enumerate()
+        .skip(rows.start)
+        .take(rows.len())
+      {
+        let y = app_top + row as i32 * ROW_HEIGHT;
+        let icon = model.icons.get(&stream.icon).and_then(Option::as_ref);
+        let initial = stream
+          .name
+          .chars()
+          .next()
+          .unwrap_or('?')
+          .to_uppercase()
+          .to_string();
+        picture(cr, icon, left, y + 8, 23, &initial)?;
+        color(cr, TEXT, 1.0);
+        label(
+          cr,
+          &stream.name,
+          (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
+          13,
+          Normal,
+          Left,
+        );
+        color(cr, DIM, 1.0);
+        label(
+          cr,
+          if stream.id.recording {
+            "Microphone"
+          } else {
+            "Playback"
+          },
+          (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
+          10,
+          Normal,
+          Left,
+        );
+        draw_volume(
+          cr,
+          y + 15,
+          Slider::Stream(stream.id),
+          model
+            .volume(Slider::Stream(stream.id), Some(stream.volume))
+            .as_ref(),
+        )?;
+      }
+      Ok(())
+    });
   }
   if model.panel == Panel::Time {
     return paint_calendar(cr, model);
@@ -4203,65 +4408,80 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         Center,
       );
     }
-    for (row, index) in model.visible_history().enumerate() {
-      let y = HISTORY_TOP + row as i32 * ROW_HEIGHT;
-      let notice = &model.notices[index];
-      let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
-      let dismiss_y = y + 3;
-      let close_hovered = model.hovering(dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE);
-      if model.hovering(left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
-        fill_round(
+    let clip = (
+      PANEL_X,
+      HISTORY_TOP - 2,
+      PANEL_WIDTH,
+      VISIBLE_ROWS as i32 * ROW_HEIGHT,
+    );
+    paint_scrolled(cr, model, clip, |rows| {
+      for (row, index) in model
+        .history_rows()
+        .enumerate()
+        .skip(rows.start)
+        .take(rows.len())
+      {
+        let y = HISTORY_TOP + row as i32 * ROW_HEIGHT;
+        let notice = &model.notices[index];
+        let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
+        let dismiss_y = y + 3;
+        let close_hovered =
+          model.hovering(dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE);
+        if model.hovering(left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
+          fill_round(
+            cr,
+            (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
+            6.0,
+            ACCENT,
+            0.12,
+          )?;
+        }
+        if !notice.seen {
+          color(cr, ACCENT, 1.0);
+          cr.arc(
+            f64::from(left + 2),
+            f64::from(y + 8),
+            2.5,
+            0.0,
+            std::f64::consts::TAU,
+          );
+          cr.fill()?;
+        }
+        let text_x = if let Some(icon) = &notice.image {
+          picture(cr, Some(icon), left + 12, y + 2, 27, "")?;
+          left + 47
+        } else {
+          left + 12
+        };
+        let text_width = if notice.mirrored {
+          dismiss_x + POPUP_CLOSE_SIZE - text_x
+        } else {
+          dismiss_x - text_x - 4
+        };
+        color(cr, if notice.seen { DIM } else { TEXT }, 1.0);
+        label(
           cr,
-          (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
-          6.0,
-          ACCENT,
-          0.12,
-        )?;
-      }
-      if !notice.seen {
-        color(cr, ACCENT, 1.0);
-        cr.arc(
-          f64::from(left + 2),
-          f64::from(y + 8),
-          2.5,
-          0.0,
-          std::f64::consts::TAU,
+          &notice.summary,
+          (text_x, y, text_width),
+          13,
+          Semibold,
+          Left,
         );
-        cr.fill()?;
+        color(cr, DIM, 1.0);
+        label(
+          cr,
+          &notice.body,
+          (text_x, y + 16, text_width),
+          11,
+          Normal,
+          Left,
+        );
+        if !notice.mirrored {
+          dismissal(cr, dismiss_x, dismiss_y, close_hovered)?;
+        }
       }
-      let text_x = if let Some(icon) = &notice.image {
-        picture(cr, Some(icon), left + 12, y + 2, 27, "")?;
-        left + 47
-      } else {
-        left + 12
-      };
-      let text_width = if notice.mirrored {
-        dismiss_x + POPUP_CLOSE_SIZE - text_x
-      } else {
-        dismiss_x - text_x - 4
-      };
-      color(cr, if notice.seen { DIM } else { TEXT }, 1.0);
-      label(
-        cr,
-        &notice.summary,
-        (text_x, y, text_width),
-        13,
-        Semibold,
-        Left,
-      );
-      color(cr, DIM, 1.0);
-      label(
-        cr,
-        &notice.body,
-        (text_x, y + 16, text_width),
-        11,
-        Normal,
-        Left,
-      );
-      if !notice.mirrored {
-        dismissal(cr, dismiss_x, dismiss_y, close_hovered)?;
-      }
-    }
+      Ok(())
+    })?;
   } else {
     label(
       cr,
@@ -4271,34 +4491,43 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       Semibold,
       Left,
     );
-    for (row, item) in model
-      .trays
-      .iter()
-      .skip(model.list_offset())
-      .take(VISIBLE_ROWS)
-      .enumerate()
-    {
-      let y = PANEL_Y + 34 + row as i32 * ROW_HEIGHT;
-      if model.hovering(left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
-        fill_round(
+    let clip = (
+      PANEL_X,
+      TRAY_TOP,
+      PANEL_WIDTH,
+      VISIBLE_ROWS as i32 * ROW_HEIGHT,
+    );
+    paint_scrolled(cr, model, clip, |rows| {
+      for (row, item) in model
+        .trays
+        .iter()
+        .enumerate()
+        .skip(rows.start)
+        .take(rows.len())
+      {
+        let y = TRAY_TOP + row as i32 * ROW_HEIGHT;
+        if model.hovering(left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
+          fill_round(
+            cr,
+            (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
+            6.0,
+            ACCENT,
+            0.12,
+          )?;
+        }
+        picture(cr, item.image.as_ref(), left, y + 4, 26, "•")?;
+        color(cr, TEXT, 1.0);
+        label(
           cr,
-          (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
-          6.0,
-          ACCENT,
-          0.12,
-        )?;
+          &item.title,
+          (left + 36, y + 9, PANEL_WIDTH - 60),
+          13,
+          Normal,
+          Left,
+        );
       }
-      picture(cr, item.image.as_ref(), left, y + 4, 26, "•")?;
-      color(cr, TEXT, 1.0);
-      label(
-        cr,
-        &item.title,
-        (left + 36, y + 9, PANEL_WIDTH - 60),
-        13,
-        Normal,
-        Left,
-      );
-    }
+      Ok(())
+    })?;
   }
   if model.count() == 0 {
     if model.panel == Panel::History {
@@ -4566,34 +4795,42 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       Center,
     );
   }
-  for (row, entry) in model
-    .day_events(selected)
-    .skip(model.list_offset())
-    .take(AGENDA_ROWS)
-    .enumerate()
-  {
-    let y = AGENDA_Y + row as i32 * AGENDA_ROW;
-    fill_round(cr, (left, y + 6, 3, AGENDA_ROW - 12), 1.5, entry.color, 1.0)?;
-    color(cr, TEXT, 1.0);
-    label(
-      cr,
-      &entry.title,
-      (left + 12, y + 4, PANEL_WIDTH - 36),
-      13,
-      Normal,
-      Left,
-    );
-    color(cr, DIM, 1.0);
-    label(
-      cr,
-      &entry.time(selected),
-      (left + 12, y + 21, PANEL_WIDTH - 36),
-      11,
-      Normal,
-      Left,
-    );
-  }
-  Ok(())
+  let clip = (
+    PANEL_X,
+    AGENDA_Y,
+    PANEL_WIDTH,
+    AGENDA_ROWS as i32 * AGENDA_ROW,
+  );
+  paint_scrolled(cr, model, clip, |rows| {
+    for (row, entry) in model
+      .day_events(selected)
+      .enumerate()
+      .skip(rows.start)
+      .take(rows.len())
+    {
+      let y = AGENDA_Y + row as i32 * AGENDA_ROW;
+      fill_round(cr, (left, y + 6, 3, AGENDA_ROW - 12), 1.5, entry.color, 1.0)?;
+      color(cr, TEXT, 1.0);
+      label(
+        cr,
+        &entry.title,
+        (left + 12, y + 4, PANEL_WIDTH - 36),
+        13,
+        Normal,
+        Left,
+      );
+      color(cr, DIM, 1.0);
+      label(
+        cr,
+        &entry.time(selected),
+        (left + 12, y + 21, PANEL_WIDTH - 36),
+        11,
+        Normal,
+        Left,
+      );
+    }
+    Ok(())
+  })
 }
 
 /// Paints an event card with its title wrapped over the lines that fit, fading the last line out
@@ -4777,7 +5014,9 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
   }
   let top = model.week_grid_top();
   let bottom = top + WEEK_VIEW_HEIGHT;
-  let origin = top - model.week_scroll;
+  let scroll = model.week_offset();
+  // Rows sit on whole pixels and the remaining fraction shifts them together.
+  let (origin, shift) = (top - scroll.floor() as i32, scroll.fract());
   let columns = 7 * WEEK_COLUMN;
   // The gutter reaches above the timeline so the first label shows whole, and labels fade out
   // at the edges instead of being cut in half.
@@ -4789,6 +5028,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     f64::from(WEEK_VIEW_HEIGHT + 2 * WEEK_LABEL_FADE),
   );
   cr.clip();
+  cr.translate(0.0, -shift);
   let fade = |distance: i32| (f64::from(distance) / f64::from(WEEK_LABEL_FADE)).clamp(0.0, 1.0);
   for hour in 0..24 {
     let line = origin + hour * WEEK_HOUR;
@@ -4806,7 +5046,9 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     f64::from(WEEK_VIEW_HEIGHT),
   );
   cr.clip();
-  let first_hour = model.week_scroll / WEEK_HOUR;
+  cr.save()?;
+  cr.translate(0.0, -shift);
+  let first_hour = (top - origin) / WEEK_HOUR;
   for hour in first_hour..(first_hour + WEEK_VIEW_HEIGHT / WEEK_HOUR + 1).min(24) {
     let y = origin + hour * WEEK_HOUR;
     for column in 0..7 {
@@ -4856,6 +5098,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     cr.stroke()?;
   }
+  cr.restore()?;
   // Content scrolled under the top edge fades into the header.
   let (red, green, blue) = blend_color(model.bar_background(), 0, 0.0);
   let seam = cairo::LinearGradient::new(0.0, f64::from(top), 0.0, f64::from(top) + WEEK_SEAM);

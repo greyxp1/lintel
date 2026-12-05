@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use cairo::{Context, ImageSurface};
 use pango::Alignment::{Center, Left, Right};
 use pango::Weight::{Normal, Semibold};
@@ -80,42 +82,66 @@ pub fn size(picker: &Picker) -> (i32, i32) {
   })
 }
 
-/// How many rows starting at `offset` fit in the list, at least one.
-pub(super) fn visible(view: &View, offset: usize) -> usize {
-  card(view)
-    .rows()
-    .min(view.matches.len().saturating_sub(offset))
-    .max(1)
+/// How many whole rows the list shows, which paging moves by.
+pub(super) fn page(view: &View) -> usize {
+  card(view).rows()
 }
 
-/// The largest offset that still fills the list down to the last row.
-pub(super) fn last_offset(view: &View) -> usize {
-  view.matches.len().saturating_sub(card(view).rows())
+pub(super) fn row_height(view: &View) -> f64 {
+  f64::from(card(view).row)
 }
 
-/// The selection and offset that show row `index` with the least scrolling.
-pub(super) fn reveal(view: &View, index: isize) -> (usize, usize) {
+/// The largest scroll offset, which shows the last row at the bottom of the list.
+pub(super) fn max_scroll(view: &View) -> f64 {
+  let card = card(view);
+  (view.matches.len() as f64 * f64::from(card.row) - f64::from(card.list.3)).max(0.0)
+}
+
+/// The rows that overlap the list scrolled to `offset`.
+fn rows(view: &View, card: &Card, offset: f64) -> Range<usize> {
+  let row = f64::from(card.row);
+  let first = ((offset / row).floor().max(0.0) as usize).min(view.matches.len());
+  let end = ((offset + f64::from(card.list.3)) / row).ceil().max(0.0) as usize;
+  first..end.min(view.matches.len()).max(first)
+}
+
+/// The rows wholly inside the list once it reaches its scroll target.
+pub(super) fn full_rows(view: &View) -> Range<usize> {
+  let card = card(view);
+  let (row, target) = (f64::from(card.row), view.scroll.target(max_scroll(view)));
+  let first = (target / row).ceil() as usize;
+  let end = ((target + f64::from(card.list.3)) / row).floor() as usize;
+  first..end.min(view.matches.len()).max(first)
+}
+
+/// The selection and scroll target that show row `index` whole with the least scrolling.
+pub(super) fn reveal(view: &View, index: isize) -> (usize, f64) {
   let last = view.matches.len().saturating_sub(1);
   let selected = index.clamp(0, last as isize) as usize;
-  let rows = card(view).rows();
-  let offset = view
-    .offset
-    .min(selected)
-    .max((selected + 1).saturating_sub(rows));
-  (selected, offset.min(last_offset(view)))
+  let card = card(view);
+  let top = selected as f64 * f64::from(card.row);
+  let target = view
+    .scroll
+    .target(max_scroll(view))
+    .min(top)
+    .max(top + f64::from(card.row - card.list.3));
+  (selected, target)
 }
 
-pub(super) fn row_at(view: &View, x: f64, y: f64) -> Option<usize> {
+pub(super) fn row_at(view: &View, scale: i32, x: f64, y: f64) -> Option<usize> {
   if !view.rows_visible() {
     return None;
   }
   let card = card(view);
-  let (left, top, width, _) = card.list;
-  if !(f64::from(left)..f64::from(left + width)).contains(&x) || y < f64::from(top) {
+  let (left, top, width, height) = card.list;
+  if !(f64::from(left)..f64::from(left + width)).contains(&x)
+    || !(f64::from(top)..f64::from(top + height)).contains(&y)
+  {
     return None;
   }
-  let row = view.offset + ((y - f64::from(top)) / f64::from(card.row)) as usize;
-  (row < view.offset + visible(view, view.offset)).then_some(row)
+  let offset = crate::scroll::snap(view.scroll.offset(max_scroll(view)), f64::from(scale));
+  let row = ((y - f64::from(top) + offset) / f64::from(card.row)) as usize;
+  (row < view.matches.len()).then_some(row)
 }
 
 fn device(picker: &Picker, (width, height): (i32, i32)) -> (u32, u32) {
@@ -150,11 +176,13 @@ pub(super) fn previews(
 ) -> (Vec<ImageKey>, Option<ImageKey>, Option<u64>) {
   let card = card(view);
   let (width, height) = device(picker, BADGE);
-  let rows = view
-    .matches
+  // Rows the list passes on its way to the scroll target load ahead of it.
+  let max = max_scroll(view);
+  let (shown, target) = (view.scroll.offset(max), view.scroll.target(max));
+  let passing =
+    rows(view, &card, shown.min(target)).start..rows(view, &card, shown.max(target)).end;
+  let rows = view.matches[passing]
     .iter()
-    .skip(view.offset)
-    .take(visible(view, view.offset))
     .filter_map(|&index| picker.clips.get(index))
     .filter(|clip| clip.image.is_some())
     .map(|clip| (clip.id, width, height))
@@ -409,15 +437,27 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
   let (left, top, width, list_height) = card.list;
   let height = card.row;
   let text_x = left + ROW_PAD;
-  let visible = visible(view, view.offset);
-  let mut y = top;
+  let max = max_scroll(view);
+  let offset = crate::scroll::snap(view.scroll.offset(max), f64::from(picker.scale));
+  let shown = rows(view, card, offset);
+  cr.save()?;
+  cr.rectangle(
+    f64::from(left),
+    f64::from(top),
+    f64::from(width),
+    f64::from(list_height),
+  );
+  cr.clip();
+  // Rows paint at their unscrolled positions, shifted together by the offset.
+  cr.translate(0.0, -offset);
   for (row, &index) in view
     .matches
     .iter()
     .enumerate()
-    .skip(view.offset)
-    .take(visible)
+    .skip(shown.start)
+    .take(shown.len())
   {
+    let y = top + row as i32 * height;
     let selected = row == view.selected;
     if selected || view.hover == Some(row) {
       round(cr, left, y, width, height, 10.0);
@@ -516,14 +556,21 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
         entry(cr, &login.name, user, text_rect(label_x), (16, selected));
       }
     }
-    y += height;
   }
-  let total = view.matches.len();
-  if total > visible {
-    let thumb = (list_height as usize * visible / total).max(24) as i32;
-    let last = last_offset(view).max(1);
-    let top = top + ((list_height - thumb) as u64 * view.offset as u64 / last as u64) as i32;
-    fill_round(cr, (left + width + 3, top, 3, thumb), 1.5, TEXT, 0.25)?;
+  cr.restore()?;
+  if max > 0.0 {
+    let content = view.matches.len() as f64 * f64::from(height);
+    let thumb = (f64::from(list_height) * f64::from(list_height) / content).max(24.0);
+    cr.save()?;
+    cr.translate(0.0, (f64::from(list_height) - thumb) * offset / max);
+    fill_round(
+      cr,
+      (left + width + 3, top, 3, thumb.round() as i32),
+      1.5,
+      TEXT,
+      0.25,
+    )?;
+    cr.restore()?;
   }
   Ok(())
 }

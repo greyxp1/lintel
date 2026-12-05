@@ -26,6 +26,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::Result;
 use crate::picker;
+use crate::scroll::Delta;
 use crate::ui::{self, Action, HEIGHT, Layer, Model, POPUP_HEIGHT, POPUP_WIDTH, WIDTH};
 
 const CARET_PERIOD: Duration = Duration::from_millis(500);
@@ -35,6 +36,36 @@ struct Buffer {
   image: ImageSurface,
   busy: bool,
   damage: Damage,
+  /// The picker card painted into this buffer at its scale, the only part that is not transparent.
+  card: Option<(Rect, i32)>,
+}
+
+/// Vertical scrolling reported since the last pointer frame.
+#[derive(Default)]
+struct AxisFrame {
+  source: Option<wl_pointer::AxisSource>,
+  value: f64,
+  value120: i32,
+  discrete: i32,
+}
+
+impl AxisFrame {
+  fn delta(&self) -> Option<Delta> {
+    use wl_pointer::AxisSource::{Wheel, WheelTilt};
+    // Wheels also report the axis value, which only counts when no notches were reported.
+    if self.value120 != 0 {
+      Some(Delta::Steps(f64::from(self.value120) / 120.0))
+    } else if self.discrete != 0 {
+      Some(Delta::Steps(f64::from(self.discrete)))
+    } else if self.value == 0.0 {
+      None
+    } else if matches!(self.source, Some(Wheel | WheelTilt)) {
+      // Compositors report 15 units per notch.
+      Some(Delta::Steps(self.value / 15.0))
+    } else {
+      Some(Delta::Pixels(self.value))
+    }
+  }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -222,6 +253,7 @@ pub struct Desktop {
   bar_overlay: bool,
   target: Option<Layer>,
   xy: (f64, f64),
+  axis: AxisFrame,
   model: Rc<RefCell<Model>>,
   actions: Vec<Action>,
 }
@@ -238,7 +270,8 @@ impl Desktop {
     let viewporter = globals.bind(&qh, 1..=1, ()).ok();
     let pixels = globals.bind(&qh, 1..=1, ()).ok();
     let cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
-    let _ = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=5, ());
+    // Version 8 reports high-resolution wheel steps.
+    let _ = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=8, ());
     let mut desktop = Self {
       conn,
       queue: Some(queue),
@@ -271,6 +304,7 @@ impl Desktop {
       bar_overlay: false,
       target: None,
       xy: (0.0, 0.0),
+      axis: AxisFrame::default(),
       model,
       actions: Vec::new(),
     };
@@ -816,22 +850,6 @@ impl Desktop {
     true
   }
 
-  pub fn animate_bar(&mut self) -> bool {
-    let Some(bar) = &mut self.bar else {
-      return false;
-    };
-    let model = self.model.borrow();
-    if bar.motion.is_some() || model.panel_hover_animating() {
-      bar.dirty = true;
-      return true;
-    }
-    if model.header_hover_animating() {
-      bar.damage.add(ui::BarRegion::Header);
-      return true;
-    }
-    false
-  }
-
   fn draw(
     shm: &wl_shm::WlShm,
     compositor: &wl_compositor::WlCompositor,
@@ -843,8 +861,10 @@ impl Desktop {
     let Some((width, height)) = surface.configure else {
       return Ok(());
     };
+    // While a frame callback is pending, changes collect until it paints them at the next frame.
     if (!surface.dirty && matches!(surface.damage, Damage::Clean))
       || surface.requested != (width, height)
+      || surface.frame.is_some()
     {
       return Ok(());
     }
@@ -905,6 +925,7 @@ impl Desktop {
           image,
           busy: false,
           damage: Damage::Full,
+          card: None,
         });
         surface.backing.len() - 1
       }
@@ -913,6 +934,9 @@ impl Desktop {
     let buffer = &mut surface.backing[index];
     let cr = Context::new(&buffer.image)?;
     cr.scale(f64::from(scale), f64::from(scale));
+    if kind == Layer::Bar {
+      model.bar_scale.set(scale);
+    }
     if let Damage::Partial(regions) = buffer.damage {
       for region in regions.into_iter().flatten() {
         let (x, y, w, h) = region.bounds(model);
@@ -928,9 +952,7 @@ impl Desktop {
       drop(cr);
       buffer.image.flush();
       surface.surface.attach(Some(&buffer.handle), 0, 0);
-      if kind == Layer::Bar && surface.frame.is_none() && music_frame(model) {
-        surface.frame = Some(surface.surface.frame(qh, kind));
-      }
+      surface.frame = Some(surface.surface.frame(qh, kind));
       surface.surface.commit();
       buffer.busy = true;
       buffer.damage = Damage::Clean;
@@ -987,13 +1009,20 @@ impl Desktop {
       }
       surface.painted = Some(buffer.image.clone());
     } else if kind == Layer::Picker {
+      // Only cards ever painted into this buffer need clearing, since the rest stays transparent.
+      let card = picker_card((width, height), model);
+      let (x, y, w, h) = buffer
+        .card
+        .replace((card, scale))
+        .filter(|&(_, painted)| painted == scale)
+        .map_or((0, 0, width, height), |(old, _)| union(old, card));
+      cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
       cr.set_operator(cairo::Operator::Clear);
-      cr.paint()?;
+      cr.fill()?;
       cr.set_operator(cairo::Operator::Over);
-      let (x, y, ..) = picker_card((width, height), model);
       cr.save()?;
-      cr.translate(f64::from(x), f64::from(y));
-      ui::paint(&cr, model, kind)?;
+      cr.translate(f64::from(card.0), f64::from(card.1));
+      picker::paint(&cr, &model.picker, model.opacity)?;
       cr.restore()?;
     } else {
       ui::paint(&cr, model, kind)?;
@@ -1081,15 +1110,8 @@ impl Desktop {
       let card = picker_card((width, height), model);
       match surface.card.replace(card) {
         Some(old) => {
-          let (left, top) = (old.0.min(card.0), old.1.min(card.1));
-          let right = (old.0 + old.2).max(card.0 + card.2);
-          let bottom = (old.1 + old.3).max(card.1 + card.3);
-          (
-            left * scale,
-            top * scale,
-            (right - left) * scale,
-            (bottom - top) * scale,
-          )
+          let (x, y, w, h) = union(old, card);
+          (x * scale, y * scale, w * scale, h * scale)
         }
         None => (0, 0, pixel_w, pixel_h),
       }
@@ -1097,13 +1119,8 @@ impl Desktop {
       (0, 0, pixel_w, pixel_h)
     };
     surface.surface.damage_buffer(x, y, w, h);
-    if surface.frame.is_none()
-      && match kind {
-        Layer::Popup => model.timed_popups(),
-        Layer::Bar => music_frame(model),
-        _ => false,
-      }
-    {
+    // Every paint waits for its frame callback, which paints what changed and continues animations.
+    if !matches!(kind, Layer::Corner(..)) {
       surface.frame = Some(surface.surface.frame(qh, kind));
     }
     surface.surface.commit();
@@ -1123,6 +1140,14 @@ impl Desktop {
       Layer::Backdrop => None,
     }
   }
+}
+
+/// The smallest rectangle containing both.
+fn union(a: Rect, b: Rect) -> Rect {
+  let (left, top) = (a.0.min(b.0), a.1.min(b.1));
+  let right = (a.0 + a.2).max(b.0 + b.2);
+  let bottom = (a.1 + a.3).max(b.1 + b.3);
+  (left, top, right - left, bottom - top)
 }
 
 fn invalidate(surface: &mut Option<Surface>) {
@@ -1257,6 +1282,9 @@ impl Dispatch<wl_surface::WlSurface, Layer> for Desktop {
         _ => false,
       };
       let mut model = state.model.borrow_mut();
+      if *kind == Layer::Bar {
+        model.bar_scale.set(scale);
+      }
       if tracked && model.picker.scale != scale {
         model.picker.scale = scale;
         state.actions.push(Action::Picker(picker::Command::Scale));
@@ -1351,12 +1379,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Layer> for Desktop {
   }
 }
 
-fn music_frame(model: &Model) -> bool {
-  model.lyric_scroll_animating()
-    || model.music_marquee(ui::BarRegion::MusicTitle)
-    || model.music_marquee(ui::BarRegion::MusicList)
-}
-
 impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
   fn event(
     state: &mut Self,
@@ -1366,32 +1388,52 @@ impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
     _: &Connection,
     _: &QueueHandle<Self>,
   ) {
-    let (animate, lyrics, title, list) = {
-      let model = state.model.borrow();
-      (
-        model.timed_popups(),
-        model.lyric_scroll_animating(),
-        model.music_marquee(ui::BarRegion::MusicTitle),
-        model.music_marquee(ui::BarRegion::MusicList),
-      )
+    let shared = state.model.clone();
+    let mut model = shared.borrow_mut();
+    let Some(surface) = state
+      .surface(*kind)
+      .filter(|surface| surface.frame.as_ref() == Some(callback))
+    else {
+      return;
     };
-    if let Some(surface) = state.surface(*kind)
-      && surface.frame.as_ref() == Some(callback)
-    {
-      surface.frame = None;
-      if *kind == Layer::Bar {
+    surface.frame = None;
+    // Animations advance by wall-clock time, one step per frame of the display.
+    let now = Instant::now();
+    match kind {
+      Layer::Bar => {
+        if surface.motion.is_some() || model.panel_hover_animating() {
+          surface.dirty = true;
+        }
+        if model.step_scroll(now) {
+          match model.scroll_region() {
+            Some(region) => surface.damage.add(region),
+            None => surface.dirty = true,
+          }
+        }
         for (active, region) in [
-          (lyrics, ui::BarRegion::Lyrics),
-          (title, ui::BarRegion::MusicTitle),
-          (list, ui::BarRegion::MusicList),
+          (model.header_hover_animating(), ui::BarRegion::Header),
+          (model.lyric_scroll_animating(), ui::BarRegion::Lyrics),
+          (
+            model.music_marquee(ui::BarRegion::MusicTitle),
+            ui::BarRegion::MusicTitle,
+          ),
+          (
+            model.music_marquee(ui::BarRegion::MusicList),
+            ui::BarRegion::MusicList,
+          ),
         ] {
           if active {
             surface.damage.add(region);
           }
         }
-      } else if *kind == Layer::Popup {
-        surface.dirty |= animate;
       }
+      Layer::Popup => surface.dirty |= model.timed_popups(),
+      Layer::Picker if model.picker.animate(now) => {
+        surface.dirty = true;
+        drop(model);
+        state.hover_picker();
+      }
+      _ => {}
     }
   }
 }
@@ -1774,30 +1816,48 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
           bar.dirty = true;
         }
       }
+      Event::AxisSource {
+        axis_source: WEnum::Value(source),
+      } => state.axis.source = Some(source),
       Event::Axis {
         axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
         value,
         ..
-      } if state.target == Some(Layer::Picker) => {
-        if state.picker_pointer().is_some() && state.model.borrow_mut().picker.scroll(value) {
-          state
-            .actions
-            .push(Action::Picker(picker::Command::Previews));
-          state.hover_picker();
-          invalidate(&mut state.picker);
-        }
-      }
-      Event::Axis {
+      } => state.axis.value += value,
+      Event::AxisDiscrete {
         axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
-        value,
-        ..
-      } if value != 0.0 && state.target == Some(Layer::Bar) => {
-        let mut model = state.model.borrow_mut();
-        model.scroll(value, state.xy.0 as i32, state.xy.1 as i32);
-        if model.panel == ui::Panel::Music {
-          state.actions.push(Action::SmallCovers);
+        discrete,
+      } => state.axis.discrete += discrete,
+      Event::AxisValue120 {
+        axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+        value120,
+      } => state.axis.value120 += value120,
+      // Scrolling is applied once per frame, which groups a notch with its axis value.
+      Event::Frame => {
+        let Some(delta) = std::mem::take(&mut state.axis).delta() else {
+          return;
+        };
+        match state.target {
+          Some(Layer::Picker) => {
+            if state.picker_pointer().is_some() && state.model.borrow_mut().picker.scroll(delta) {
+              state
+                .actions
+                .push(Action::Picker(picker::Command::Previews));
+              state.hover_picker();
+              invalidate(&mut state.picker);
+            }
+          }
+          Some(Layer::Bar) => {
+            let mut model = state.model.borrow_mut();
+            if model.scroll(delta, state.xy.0 as i32, state.xy.1 as i32) {
+              if model.panel == ui::Panel::Music {
+                state.actions.push(Action::SmallCovers);
+              }
+              invalidate(&mut state.bar);
+            }
+          }
+          _ => {}
         }
-        invalidate(&mut state.bar);
       }
       _ => {}
     }

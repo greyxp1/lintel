@@ -9,6 +9,7 @@ use std::process::Command as Process;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use cairo::ImageSurface;
 use gio::glib::MainContext;
@@ -18,6 +19,7 @@ pub use paint::{RADIUS, paint, size};
 
 use crate::background;
 use crate::pinentry::Prompt;
+use crate::scroll::{Delta, Scroll};
 use crate::services::{DEFAULT_TIMEOUT, Services};
 use crate::ui::{Model, Notice, image};
 
@@ -111,9 +113,9 @@ struct View {
   cursor: usize,
   matches: Vec<usize>,
   selected: usize,
-  offset: usize,
+  /// The list scroll position in pixels.
+  scroll: Scroll,
   hover: Option<usize>,
-  scroll: f64,
   step: Step,
   status: Status,
   /// A pinentry request from `rbw unlock`, cancelled when dropped.
@@ -222,9 +224,8 @@ impl Picker {
       cursor: search.len(),
       matches: Vec::new(),
       selected: 0,
-      offset: 0,
+      scroll: Scroll::default(),
       hover: None,
-      scroll: 0.0,
       step: Step::List,
       prompt: None,
       status: if ready {
@@ -337,20 +338,21 @@ impl Picker {
       self.select(selected);
     } else {
       view.selected = 0;
-      view.offset = 0;
+      view.scroll = Scroll::default();
     }
   }
 
-  /// Selects row `index`, scrolling as little as possible to show it.
-  fn select(&mut self, index: isize) {
-    let Some(view) = &self.view else {
-      return;
+  /// Selects row `index`, easing the list as little as possible to show it, and returns whether
+  /// the selection or scroll target changed.
+  fn select(&mut self, index: isize) -> bool {
+    let Some(view) = &mut self.view else {
+      return false;
     };
-    let (selected, offset) = paint::reveal(view, index);
-    if let Some(view) = &mut self.view {
-      view.selected = selected;
-      view.offset = offset;
-    }
+    let (selected, target) = paint::reveal(view, index);
+    let max = paint::max_scroll(view);
+    let moved = view.scroll.ease_to(target, max);
+    let previous = std::mem::replace(&mut view.selected, selected);
+    moved || previous != selected
   }
 
   fn back(&mut self) {
@@ -420,8 +422,8 @@ impl Picker {
     let list = matches!(view.step, Step::List);
     let clipboard = list && view.mode == Mode::Clipboard;
     let empty = view.query.is_empty();
-    let rows = paint::visible(view, view.offset) as isize;
-    let previous = (view.selected, view.offset);
+    let rows = paint::page(view) as isize;
+    let selected = view.selected as isize;
     let movement = match sym {
       keysyms::KEY_Up | keysyms::KEY_ISO_Left_Tab => Some(-1),
       keysyms::KEY_Down | keysyms::KEY_Tab => Some(1),
@@ -434,11 +436,7 @@ impl Picker {
       _ => None,
     };
     let changed = if let Some(delta) = movement {
-      self.select(previous.0 as isize + delta);
-      self
-        .view
-        .as_ref()
-        .is_some_and(|view| previous != (view.selected, view.offset))
+      self.select(selected + delta)
     } else {
       match sym {
         keysyms::KEY_Escape => {
@@ -480,7 +478,7 @@ impl Picker {
     let Some(view) = &self.view else {
       return false;
     };
-    let hover = pointer.and_then(|(x, y)| paint::row_at(view, x, y));
+    let hover = pointer.and_then(|(x, y)| paint::row_at(view, self.scale, x, y));
     let Some(view) = &mut self.view else {
       return false;
     };
@@ -499,34 +497,33 @@ impl Picker {
         }
       };
     }
-    let row = paint::row_at(view, x, y)?;
+    let row = paint::row_at(view, self.scale, x, y)?;
     self.view.as_mut()?.selected = row;
     Some(Command::Activate)
   }
 
-  pub fn scroll(&mut self, amount: f64) -> bool {
+  pub fn scroll(&mut self, delta: Delta) -> bool {
     let Some(view) = &mut self.view else {
       return false;
     };
-    // Wheel notches arrive as 15 units, touchpads as many smaller steps.
-    view.scroll += amount;
-    let rows = (view.scroll / 15.0).trunc();
-    view.scroll -= rows * 15.0;
-    let Some(view) = &self.view else {
-      return false;
-    };
-    let last = paint::last_offset(view);
-    let offset = (view.offset as isize + rows as isize).clamp(0, last as isize) as usize;
-    if offset == view.offset {
+    let (row, max) = (paint::row_height(view), paint::max_scroll(view));
+    if !view.scroll.scroll(delta, row, max) {
       return false;
     }
-    let visible = paint::visible(view, offset);
-    let Some(view) = &mut self.view else {
-      return false;
-    };
-    view.offset = offset;
-    view.selected = view.selected.clamp(offset, offset + visible - 1);
+    // The selection stays on a row that is whole once the list settles.
+    let full = paint::full_rows(view);
+    if !full.is_empty() {
+      view.selected = view.selected.clamp(full.start, full.end - 1);
+    }
     true
+  }
+
+  /// Advances list scrolling to `now`, returning whether it moved.
+  pub fn animate(&mut self, now: Instant) -> bool {
+    self.view.as_mut().is_some_and(|view| {
+      let max = paint::max_scroll(view);
+      view.scroll.step(now, max)
+    })
   }
 }
 

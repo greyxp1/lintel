@@ -9,6 +9,7 @@ mod picker;
 mod pinentry;
 mod process;
 mod recording;
+mod scroll;
 mod services;
 mod state;
 mod ui;
@@ -178,7 +179,6 @@ fn run() -> Result<()> {
     main_loop: main_loop.clone(),
     failed: RefCell::new(None),
     wants_write: Cell::new(false),
-    animating: Cell::new(false),
     search_timer: RefCell::new(None),
     model: model.clone(),
   });
@@ -634,7 +634,7 @@ fn run() -> Result<()> {
                 state.search_cursor = 0;
                 state.search_edited();
                 state.lyrics_id.clear();
-                state.lyrics = Default::default();
+                state.set_lyrics(Default::default());
                 state.lyrics_status = None;
                 state.invalidate_playlist_sync();
                 if player_running {
@@ -1173,7 +1173,6 @@ struct Display {
   main_loop: MainLoop,
   failed: RefCell<Option<Box<dyn std::error::Error>>>,
   wants_write: Cell<bool>,
-  animating: Cell<bool>,
   search_timer: RefCell<Option<(Instant, glib::SourceId)>>,
   model: Rc<RefCell<Model>>,
 }
@@ -1193,21 +1192,6 @@ impl Display {
       }
     };
     self.update_search_timer();
-    if !self.animating.get() && self.desktop.borrow_mut().animate_bar() {
-      self.animating.set(true);
-      let display = self.clone();
-      glib::timeout_add_local(Duration::from_millis(16), move || {
-        if display.desktop.borrow_mut().animate_bar() {
-          display.draw(false);
-        }
-        if display.desktop.borrow_mut().animate_bar() {
-          ControlFlow::Continue
-        } else {
-          display.animating.set(false);
-          ControlFlow::Break
-        }
-      });
-    }
     match result {
       Ok(false) if !self.wants_write.replace(true) => {
         let display = self.clone();
@@ -1275,7 +1259,7 @@ fn fetch_lyrics(display: &Rc<Display>) {
   let song = state.track.id.clone();
   if song.is_empty() {
     state.lyrics_id.clear();
-    state.lyrics = Default::default();
+    state.set_lyrics(Default::default());
     state.lyrics_status = Some("Play a song to see lyrics".into());
     drop(state);
     display.refresh();
@@ -1287,7 +1271,7 @@ fn fetch_lyrics(display: &Rc<Display>) {
   }
   state.lyrics_id.clone_from(&song);
   state.lyrics_metadata = with_metadata;
-  state.lyrics = Default::default();
+  state.set_lyrics(Default::default());
   state.lyrics_status = Some("Loading lyrics…".into());
   if state.music_tab == MusicTab::Lyrics {
     state.reset_music_scroll();
@@ -1308,10 +1292,10 @@ fn fetch_lyrics(display: &Rc<Display>) {
       match result {
         Ok(Some(lyrics)) if !lyrics.lines.is_empty() => {
           state.lyrics_status = None;
-          state.lyrics = lyrics;
+          state.set_lyrics(lyrics);
         }
         Ok(Some(lyrics)) if lyrics.instrumental => {
-          state.lyrics = lyrics;
+          state.set_lyrics(lyrics);
           state.lyrics_status = Some("Instrumental".into());
         }
         Ok(_) => state.lyrics_status = Some("No lyrics available".into()),
