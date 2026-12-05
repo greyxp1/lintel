@@ -1553,6 +1553,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
           ) {
+            state.repeated_key = None;
             state.keyboard_state = Some(xkb::State::new(&map));
           }
         }
@@ -1597,6 +1598,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
         group,
         ..
       } => {
+        // A held shortcut must not become text when its modifiers are released.
+        state.repeated_key = None;
         if let Some(keyboard) = &mut state.keyboard_state {
           keyboard.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
         }
@@ -1618,6 +1621,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
         state: WEnum::Value(wl_keyboard::KeyState::Pressed),
         ..
       } if state.bar_keyboard_focus => {
+        state.repeated_key = None;
         let Some(keyboard) = &state.keyboard_state else {
           return;
         };
