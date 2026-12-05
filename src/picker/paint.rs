@@ -573,20 +573,6 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
     ))?;
   }
   cr.restore()?;
-  if max > 0.0 {
-    let content = view.matches.len() as f64 * f64::from(height);
-    let thumb = (f64::from(list_height) * f64::from(list_height) / content).max(24.0);
-    cr.save()?;
-    cr.translate(0.0, (f64::from(list_height) - thumb) * offset / max);
-    fill_round(
-      cr,
-      (left + width + 3, top, 3, thumb.round() as i32),
-      1.5,
-      TEXT,
-      0.25,
-    )?;
-    cr.restore()?;
-  }
   Ok(())
 }
 
