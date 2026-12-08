@@ -45,8 +45,11 @@ const TRANSPORT_Y: i32 = 309;
 const TAB_Y: i32 = PANEL_Y + 17;
 const TAB_START: i32 = MUSIC_LEFT - 4;
 const TAB_WIDTH: i32 = 28;
-const MUSIC_TAB_WIDTH: i32 = 81;
+const MUSIC_TAB_WIDTH: i32 = 72;
 const MUSIC_TAB_HEIGHT: i32 = 32;
+/// The song recognition button follows the tabs with a square highlight.
+const IDENTIFY_X: i32 = TAB_START + 4 * MUSIC_TAB_WIDTH;
+const IDENTIFY_WIDTH: i32 = MUSIC_TAB_HEIGHT + 3;
 const SAVE_WIDTH: i32 = 55;
 const SAVE_X: i32 = PLAYER_X - SAVE_WIDTH - 12;
 const LIST_Y: i32 = PANEL_Y + 60;
@@ -411,6 +414,7 @@ pub enum Action {
   /// Fetches the calendar grid starting at this day number.
   Calendar(i32),
   StopRecording,
+  Identify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -602,6 +606,7 @@ pub struct Model {
   week_scroll: Scroll,
   pub(crate) calendar: crate::calendar::Update,
   pub recording: Recording,
+  pub identifying: bool,
 }
 
 impl Model {
@@ -2165,6 +2170,11 @@ impl Model {
       {
         return self.music_tab_shortcut(((x - TAB_START) / MUSIC_TAB_WIDTH) as usize);
       }
+      if (TAB_Y..TAB_Y + MUSIC_TAB_HEIGHT).contains(&y)
+        && (IDENTIFY_X..IDENTIFY_X + IDENTIFY_WIDTH).contains(&x)
+      {
+        return Some(Action::Identify);
+      }
       if self.lyrics_view() {
         let line = self
           .lyric_hits
@@ -3208,6 +3218,16 @@ pub(crate) fn search_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
   cr.stroke()
 }
 
+fn identify_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
+  let (x, y) = (f64::from(x), f64::from(y));
+  cr.set_line_width(1.6);
+  for (offset, height) in [(-6.0, 2.0), (-2.0, 6.5), (2.0, 4.0), (6.0, 1.5)] {
+    cr.move_to(x + offset, y - height);
+    cr.line_to(x + offset, y + height);
+  }
+  cr.stroke()
+}
+
 fn paint_search_field(cr: &Context, model: &Model, left: i32, width: i32) -> cairo::Result<()> {
   fill_round(cr, (left - 3, LIST_Y, width + 3, 30), 6.0, 0x313244, 1.0)?;
   color(cr, TEXT, 1.0);
@@ -3277,6 +3297,30 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       Center,
     );
   }
+  let hovered = model.hovering(IDENTIFY_X, TAB_Y, IDENTIFY_WIDTH, MUSIC_TAB_HEIGHT);
+  if model.identifying || hovered {
+    fill_round(
+      cr,
+      (IDENTIFY_X + 1, TAB_Y, IDENTIFY_WIDTH - 3, MUSIC_TAB_HEIGHT),
+      7.0,
+      model.music_accent(),
+      if hovered { 0.25 } else { 0.16 },
+    )?;
+  }
+  color(
+    cr,
+    if model.identifying {
+      model.music_accent()
+    } else {
+      TEXT
+    },
+    1.0,
+  );
+  identify_symbol(
+    cr,
+    IDENTIFY_X + 1 + MUSIC_TAB_HEIGHT / 2,
+    TAB_Y + MUSIC_TAB_HEIGHT / 2,
+  )?;
 
   if model.lyrics_view() {
     if model.lyrics_scrolled && model.lyric_marker().is_some() {

@@ -8,6 +8,7 @@ mod media;
 mod picker;
 mod pinentry;
 mod process;
+mod recognition;
 mod recording;
 mod scroll;
 mod services;
@@ -801,6 +802,7 @@ fn run() -> Result<()> {
           Action::Picker(command) => pickers.run(command),
           Action::Calendar(start) => calendar.fetch(start),
           Action::StopRecording => stop_recording.stop(),
+          Action::Identify => recognition::identify(display, &services),
         }
       }
       display.draw(false);
