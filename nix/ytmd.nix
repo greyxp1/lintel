@@ -3,9 +3,7 @@
   buildGoModule,
   fetchFromGitHub,
   go_1_27,
-  lib,
   libpulseaudio,
-  makeWrapper,
 }:
 (buildGoModule.override {go = go_1_27;}) (finalAttrs: {
   pname = "ytmd";
@@ -21,10 +19,12 @@
   subPackages = ["cmd/ytm" "cmd/ytmd"];
   env.CGO_ENABLED = 0;
   ldflags = ["-s" "-w" "-X yt-music-player/internal/version.Version=${finalAttrs.version}"];
-  nativeBuildInputs = [makeWrapper];
-  postFixup = ''
-    wrapProgram "$out/bin/ytmd" \
-      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [libpulseaudio alsa-lib]}"
+  postConfigure = ''
+    output=vendor/github.com/egoist/mygo/audio/output_linux.go
+    chmod u+w $output
+    substituteInPlace $output \
+      --replace-fail '"libpulse-simple.so.0"' '"${libpulseaudio}/lib/libpulse-simple.so.0"' \
+      --replace-fail '"libasound.so.2"' '"${alsa-lib}/lib/libasound.so.2"'
   '';
   meta.platforms = ["x86_64-linux"];
 })
