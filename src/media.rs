@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -559,7 +560,71 @@ fn library_request<T: serde::de::DeserializeOwned>(args: &[&str]) -> MediaResult
 }
 
 fn library(args: &[&str]) -> Result<Vec<u8>, String> {
-  crate::process::run("lintel-ytmusic", args, None)
+  let reply =
+    library_output(args).map_err(|error| format!("Could not run lintel-ytmusic: {error}"))?;
+  if reply.code == 0 {
+    Ok(reply.out.into_bytes())
+  } else {
+    Err(crate::process::failure("lintel-ytmusic", &reply.err))
+  }
+}
+
+struct Helper {
+  stdin: ChildStdin,
+  stdout: BufReader<ChildStdout>,
+}
+
+#[derive(Deserialize)]
+struct HelperReply {
+  code: i32,
+  out: String,
+  err: String,
+}
+
+static HELPERS: Mutex<Vec<Helper>> = Mutex::new(Vec::new());
+
+impl Helper {
+  fn spawn() -> io::Result<Self> {
+    // Terminal interrupts reach Lintel, which closes helpers itself.
+    let mut child = Command::new("lintel-ytmusic")
+      .arg("serve")
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .process_group(0)
+      .spawn()?;
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    thread::spawn(move || child.wait());
+    Ok(Self { stdin, stdout })
+  }
+
+  fn call(&mut self, request: &[u8]) -> io::Result<HelperReply> {
+    self.stdin.write_all(request)?;
+    let mut line = String::new();
+    self.stdout.read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+  }
+}
+
+/// Runs a `lintel-ytmusic` command in an idle helper process, starting one if none is free.
+fn library_output(args: &[&str]) -> io::Result<HelperReply> {
+  let mut request = serde_json::to_vec(args)?;
+  request.push(b'\n');
+  let pooled = HELPERS.lock().unwrap().pop();
+  // Helpers exit after a minute idle without reading another request, so a fresh one retries it.
+  let (reply, helper) = match pooled.map(|mut helper| (helper.call(&request), helper)) {
+    Some((Ok(reply), helper)) => (reply, helper),
+    _ => {
+      let mut helper = Helper::spawn()?;
+      (helper.call(&request)?, helper)
+    }
+  };
+  let mut helpers = HELPERS.lock().unwrap();
+  // Extra helpers from concurrent requests exit when their stdin closes.
+  if helpers.len() < 2 {
+    helpers.push(helper);
+  }
+  Ok(reply)
 }
 
 pub enum Library {
@@ -581,11 +646,11 @@ pub fn cached_library() -> Option<Vec<Playlist>> {
 }
 
 pub fn playlists() -> MediaResult<Library> {
-  let output = Command::new("lintel-ytmusic").arg("library").output()?;
-  match output.status.code() {
-    Some(0) => Ok(Library::Connected(serde_json::from_slice(&output.stdout)?)),
-    Some(3) => Ok(Library::Disconnected),
-    Some(4) => Ok(Library::Expired),
+  let reply = library_output(&["library"])?;
+  match reply.code {
+    0 => Ok(Library::Connected(serde_json::from_str(&reply.out)?)),
+    3 => Ok(Library::Disconnected),
+    4 => Ok(Library::Expired),
     _ => Err("Could not load your YouTube Music library".into()),
   }
 }

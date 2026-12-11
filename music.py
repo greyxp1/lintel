@@ -5,14 +5,18 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zlib
+from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPException
+from io import StringIO
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
@@ -608,7 +612,7 @@ def keep_lyrics(path, result):
         pass
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(prog="lintel music", description="YouTube Music library")
     sub = parser.add_subparsers(dest="command", required=True)
     login_command = sub.add_parser("login", help="Connect YouTube Music in your browser")
@@ -629,7 +633,7 @@ def main():
         command = sub.add_parser(name, help=help_text)
         command.add_argument("playlist_id")
         command.add_argument("video_id")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     os.umask(0o077)
     if args.command not in ("login", "logout") and not signed_in():
@@ -710,5 +714,20 @@ def main():
     return 0
 
 
+def serve():
+    # Lintel reuses this process for library requests until it has been idle for a minute.
+    while select.select([sys.stdin], [], [], 60)[0] and (line := sys.stdin.buffer.readline()):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = main(json.loads(line))
+            except SystemExit as error:
+                code = error.code
+            except BaseException as error:  # noqa: BLE001 - the helper must keep replying
+                code = 1
+                print(traceback.format_exception_only(error)[-1], end="", file=sys.stderr)
+        print(json.dumps({"code": code, "out": out.getvalue(), "err": err.getvalue()}), flush=True)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(serve() if sys.argv[1:] == ["serve"] else main())

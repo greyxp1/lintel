@@ -39,15 +39,17 @@ pub fn stdout(program: &str, output: Output) -> Result<Vec<u8>, String> {
   if output.status.success() {
     Ok(output.stdout)
   } else {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(
-      stderr
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .map_or_else(|| format!("{program} failed"), str::to_owned),
-    )
+    Err(failure(program, &String::from_utf8_lossy(&output.stderr)))
   }
+}
+
+/// Returns the last line of `stderr`, or a generic failure for `program`.
+pub fn failure(program: &str, stderr: &str) -> String {
+  stderr
+    .lines()
+    .map(str::trim)
+    .rfind(|line| !line.is_empty())
+    .map_or_else(|| format!("{program} failed"), str::to_owned)
 }
 
 /// Downloads `url` with curl, giving up after six seconds or `max_size` bytes.
