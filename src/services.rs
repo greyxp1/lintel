@@ -245,14 +245,6 @@ fn claim(bus: &DBusConnection, name: &str) -> Result<()> {
   Ok(())
 }
 
-pub fn step_volume(step: i32) -> Result<()> {
-  shell_call("StepVolume", Some(&(step,).to_variant()))
-}
-
-pub fn toggle_picker(mode: &str, search: &str) -> Result<()> {
-  shell_call("TogglePicker", Some(&(mode, search).to_variant()))
-}
-
 pub fn shell_call(method: &str, args: Option<&Variant>) -> Result<()> {
   let bus = gio::bus_get_sync(gio::BusType::Session, None::<&Cancellable>)?;
   bus.call_sync(

@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use audio::{Device, Route};
-use gio::glib::{self, ControlFlow, IOCondition, MainContext, MainLoop};
+use gio::glib::{self, ControlFlow, IOCondition, MainContext, MainLoop, prelude::ToVariant};
 use rustix::process::Signal;
 use services::Services;
 use ui::{Action, AudioChange, Model, MusicTab, Panel, Slider};
@@ -103,7 +103,7 @@ fn run() -> Result<()> {
     if args.next().is_some() {
       return Err("volume takes one argument".into());
     }
-    return services::step_volume(step);
+    return services::shell_call("StepVolume", Some(&(step,).to_variant()));
   }
   if args.peek().is_some_and(|arg| arg == "record") {
     let method = match args.nth(1).as_deref() {
@@ -137,7 +137,7 @@ fn run() -> Result<()> {
       (Some("--search"), Some(search)) if args.next().is_none() => search,
       _ => return Err("picker takes only --search QUERY".into()),
     };
-    return services::toggle_picker(&mode, &search);
+    return services::shell_call("TogglePicker", Some(&(mode, search).to_variant()));
   }
   let mut pinned = Vec::new();
   let mut mail = None;
