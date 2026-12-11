@@ -1698,37 +1698,17 @@ impl Model {
   }
 
   pub fn visible_cover_urls(&self) -> Vec<&str> {
+    let urls: Box<dyn Iterator<Item = &str>> = match self.music_tab {
+      MusicTab::Playlists => Box::new(self.playlists.iter().map(|list| list.art.as_str())),
+      MusicTab::Queue => Box::new(self.queue_songs().map(|(_, song)| song.art.as_str())),
+      MusicTab::Search if self.playlist_target.is_some() => {
+        Box::new(self.playlist_targets().map(|list| list.art.as_str()))
+      }
+      MusicTab::Search => Box::new(self.search_results.iter().map(|song| song.art.as_str())),
+      MusicTab::Lyrics => return Vec::new(),
+    };
     let rows = self.passing_rows();
-    let (skip, take) = (rows.start, rows.len());
-    match self.music_tab {
-      MusicTab::Playlists => self
-        .playlists
-        .iter()
-        .skip(skip)
-        .take(take)
-        .map(|list| list.art.as_str())
-        .collect(),
-      MusicTab::Queue => self
-        .queue_songs()
-        .skip(skip)
-        .take(take)
-        .map(|(_, song)| song.art.as_str())
-        .collect(),
-      MusicTab::Search if self.playlist_target.is_some() => self
-        .playlist_targets()
-        .skip(skip)
-        .take(take)
-        .map(|list| list.art.as_str())
-        .collect(),
-      MusicTab::Search => self
-        .search_results
-        .iter()
-        .skip(skip)
-        .take(take)
-        .map(|song| song.art.as_str())
-        .collect(),
-      MusicTab::Lyrics => Vec::new(),
-    }
+    urls.skip(rows.start).take(rows.len()).collect()
   }
 
   fn cover_color(&self) -> Option<u32> {
