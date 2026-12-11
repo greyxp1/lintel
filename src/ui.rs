@@ -731,7 +731,7 @@ impl Model {
     self.wide_music()
       && match region {
         BarRegion::MusicTitle => self.title_animating.get(),
-        BarRegion::MusicList => !self.lyrics_view() && self.row_animating.get(),
+        BarRegion::MusicRow => !self.lyrics_view() && self.row_animating.get(),
         _ => false,
       }
   }
@@ -5227,6 +5227,8 @@ pub enum BarRegion {
   Search,
   MusicTitle,
   MusicList,
+  /// The list row whose title scrolls under the pointer.
+  MusicRow,
   /// The popup countdown rings, over the cards from the last full popup paint.
   Countdown,
 }
@@ -5268,6 +5270,16 @@ impl BarRegion {
         PLAYER_X - MUSIC_LEFT + 4,
         TAB_END - LIST_Y,
       ),
+      Self::MusicRow => {
+        let (x, y, w, h) = Self::MusicList.bounds(model);
+        model.row_scroll.get().map_or((x, y, w, h), |(key, _)| {
+          let (pitch, ..) = model.list_frame();
+          let top = f64::from(LIST_Y) + key as f64 - model.list_offset();
+          let bottom = ((top + f64::from(pitch)).ceil() as i32).min(y + h);
+          let top = (top.floor() as i32).max(y);
+          (x, top, w, (bottom - top).max(0))
+        })
+      }
       Self::Search => (left - 3, LIST_Y, PLAYER_X - left - 5, 30),
       Self::Countdown => (0, 0, POPUP_WIDTH, model.popup_height().unwrap_or(0)),
     }
@@ -5290,7 +5302,7 @@ impl BarRegion {
       Self::Timeline => paint_timeline(cr, model),
       Self::Lyrics | Self::LyricRow(_) => paint_lyrics(cr, model),
       Self::MusicTitle => player_title(cr, model),
-      Self::MusicList => paint_music_library(cr, model),
+      Self::MusicList | Self::MusicRow => paint_music_library(cr, model),
       Self::Search => {
         let left = MUSIC_LEFT;
         paint_search_field(cr, model, left, PLAYER_X - left - 8)

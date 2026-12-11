@@ -1453,8 +1453,8 @@ impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
             ui::BarRegion::MusicTitle,
           ),
           (
-            model.music_marquee(ui::BarRegion::MusicList),
-            ui::BarRegion::MusicList,
+            model.music_marquee(ui::BarRegion::MusicRow),
+            ui::BarRegion::MusicRow,
           ),
         ] {
           if active {
