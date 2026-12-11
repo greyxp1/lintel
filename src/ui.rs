@@ -4456,60 +4456,30 @@ fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo
   cr.restore()
 }
 
-/// Paints a label vertically centered in a calendar header control.
-fn header_label(
-  cr: &Context,
-  text: &str,
-  (x, width): (i32, i32),
-  size: i32,
-  weight: Weight,
-  align: Alignment,
-) {
-  let rect = (x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE);
-  label_middle(cr, text, rect, size, weight, align);
-}
-
 fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   let header = model.calendar_header();
   let away = model.calendar_offset != 0;
+  let control = |x, width| (x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE);
   if let Some(title) = model.calendar_title() {
     let end = if away { header.today } else { header.tabs };
     color(cr, TEXT, 1.0);
     // The compact month header leaves room for the longest month at 13px.
-    header_label(
-      cr,
-      &title,
-      (header.left, end - 6 - header.left),
-      13,
-      Semibold,
-      Left,
-    );
+    let rect = control(header.left, end - 6 - header.left);
+    label_middle(cr, &title, rect, 13, Semibold, Left);
   }
   if away {
-    let rect = (header.today, CALENDAR_NAV_Y, TODAY_WIDTH, CALENDAR_NAV_SIZE);
-    text_button(cr, model, "Today", rect)?;
+    text_button(cr, model, "Today", control(header.today, TODAY_WIDTH))?;
   }
-  let track = header.previous - 6 - header.tabs;
-  fill_round(
-    cr,
-    (header.tabs, CALENDAR_NAV_Y, track, CALENDAR_NAV_SIZE),
-    8.0,
-    TEXT,
-    0.06,
-  )?;
+  let track = control(header.tabs, header.previous - 6 - header.tabs);
+  fill_round(cr, track, 8.0, TEXT, 0.06)?;
   for (view, name, x, width) in model.calendar_tabs() {
+    let tab = control(x, width);
     let selected = model.calendar_view == view;
-    let hovered = model.hovering((x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE));
-    segment(
-      cr,
-      (x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE),
-      2,
-      selected,
-      hovered,
-    )?;
+    let hovered = model.hovering(tab);
+    segment(cr, tab, 2, selected, hovered)?;
     color(cr, if selected || hovered { TEXT } else { DIM }, 1.0);
     let weight = if selected { Semibold } else { Normal };
-    header_label(cr, name, (x, width), 12, weight, Center);
+    label_middle(cr, name, tab, 12, weight, Center);
   }
   calendar_chevron(cr, model, header.previous, false)?;
   calendar_chevron(cr, model, header.next, true)
