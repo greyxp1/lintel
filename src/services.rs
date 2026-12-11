@@ -776,14 +776,15 @@ impl Services {
         },
       );
     self.subscriptions.borrow_mut().extend([names, changes]);
-    let _ = self.bus.emit_signal(
-      None,
-      WATCHER_PATH,
-      WATCHER,
-      "StatusNotifierHostRegistered",
-      None,
-    );
+    self.watcher_signal("StatusNotifierHostRegistered", None);
     Ok(())
+  }
+
+  fn watcher_signal(&self, signal: &str, item: Option<&Address>) {
+    let item = item.map(|item| (item_id(item),).to_variant());
+    let _ = self
+      .bus
+      .emit_signal(None, WATCHER_PATH, WATCHER, signal, item.as_ref());
   }
 
   fn add_item(self: &Rc<Self>, sender: &str, service: &str) {
@@ -830,13 +831,7 @@ impl Services {
       owner,
     });
     drop(items);
-    let _ = self.bus.emit_signal(
-      None,
-      WATCHER_PATH,
-      WATCHER,
-      "StatusNotifierItemRegistered",
-      Some(&(item_id(&address),).to_variant()),
-    );
+    self.watcher_signal("StatusNotifierItemRegistered", Some(&address));
     self.refresh_item(&address);
   }
 
@@ -860,13 +855,7 @@ impl Services {
       .trays
       .retain(|item| !removed.contains(&item.address));
     for addr in removed {
-      let _ = self.bus.emit_signal(
-        None,
-        WATCHER_PATH,
-        WATCHER,
-        "StatusNotifierItemUnregistered",
-        Some(&(item_id(&addr),).to_variant()),
-      );
+      self.watcher_signal("StatusNotifierItemUnregistered", Some(&addr));
     }
     (self.refresh)();
   }
