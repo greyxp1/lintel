@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2715,7 +2716,7 @@ pub(crate) fn color(cr: &Context, rgb: u32, alpha: f64) {
 
 pub(crate) fn round(cr: &Context, x: i32, y: i32, w: i32, h: i32, radius: f64) {
   let (x, y, w, h) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
-  let half_pi = std::f64::consts::FRAC_PI_2;
+  let half_pi = FRAC_PI_2;
   cr.new_sub_path();
   cr.arc(x + w - radius, y + radius, radius, -half_pi, 0.0);
   cr.arc(x + w - radius, y + h - radius, radius, 0.0, half_pi);
@@ -3235,7 +3236,7 @@ pub(crate) fn search_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
   let (x, y) = (f64::from(x), f64::from(y));
   cr.set_line_width(1.45);
   cr.new_sub_path();
-  cr.arc(x - 1.5, y - 1.5, 4.4, 0.0, std::f64::consts::TAU);
+  cr.arc(x - 1.5, y - 1.5, 4.4, 0.0, TAU);
   cr.move_to(x + 2.0, y + 2.0);
   cr.line_to(x + 6.5, y + 6.5);
   cr.stroke()
@@ -3708,7 +3709,6 @@ fn new_lyric_layout(cr: &Context, text: &str) -> pango::Layout {
 }
 
 fn paint_music_note(cr: &Context, x: f64, y: f64, size: f64) -> cairo::Result<()> {
-  use std::f64::consts::{FRAC_PI_2, PI};
   cr.save()?;
   cr.translate(x, y);
   cr.scale(size / 24.0, size / 24.0);
@@ -3956,13 +3956,13 @@ fn paint_audio_device(cr: &Context, x: f64, y: f64, device: Device) -> cairo::Re
   if device == Device::Input {
     round(cr, x as i32 - 3, y as i32 - 7, 6, 10, 3.0);
     cr.stroke()?;
-    cr.arc(x, y + 1.0, 5.0, 0.0, std::f64::consts::PI);
+    cr.arc(x, y + 1.0, 5.0, 0.0, PI);
     cr.move_to(x, y + 6.0);
     cr.rel_line_to(0.0, 3.0);
     cr.stroke()
   } else {
     cr.new_sub_path();
-    cr.arc(x, y, 6.0, std::f64::consts::PI, std::f64::consts::TAU);
+    cr.arc(x, y, 6.0, PI, TAU);
     cr.stroke()?;
     round(cr, x as i32 - 7, y as i32 - 1, 4, 7, 1.5);
     round(cr, x as i32 + 3, y as i32 - 1, 4, 7, 1.5);
@@ -4411,7 +4411,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
           f64::from(HISTORY_TAB_Y + HISTORY_TAB_HEIGHT / 2),
           2.5,
           0.0,
-          std::f64::consts::TAU,
+          TAU,
         );
         cr.fill()?;
       }
@@ -4452,13 +4452,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       }
       if !notice.seen {
         color(cr, ACCENT, 1.0);
-        cr.arc(
-          f64::from(left + 2),
-          f64::from(y + 8),
-          2.5,
-          0.0,
-          std::f64::consts::TAU,
-        );
+        cr.arc(f64::from(left + 2), f64::from(y + 8), 2.5, 0.0, TAU);
         cr.fill()?;
       }
       let text_x = if let Some(icon) = &notice.image {
@@ -4752,7 +4746,7 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
         f64::from(circle_y + CALENDAR_DAY) + 3.5,
         1.75,
         0.0,
-        std::f64::consts::TAU,
+        TAU,
       );
       color(cr, dot, if current { 1.0 } else { 0.45 });
       cr.fill()?;
@@ -5103,13 +5097,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     0x11111b,
     0.94,
   )?;
-  cr.arc(
-    f64::from(x + 16),
-    f64::from(y + height / 2),
-    4.0,
-    0.0,
-    std::f64::consts::TAU,
-  );
+  cr.arc(f64::from(x + 16), f64::from(y + height / 2), 4.0, 0.0, TAU);
   color(cr, entry.color, 1.0);
   cr.fill()?;
   color(cr, DIM, 1.0);
@@ -5187,7 +5175,7 @@ fn paint_countdowns(cr: &Context, model: &Model) -> cairo::Result<()> {
   let width = POPUP_WIDTH - 1;
   let height = POPUP_HEIGHT - 1;
   let radius = POPUP_RADIUS - 0.5;
-  let perimeter = f64::from(2 * (width + height)) - (8.0 - std::f64::consts::TAU) * radius;
+  let perimeter = f64::from(2 * (width + height)) - (8.0 - TAU) * radius;
   cr.set_line_width(1.0);
   cr.set_line_cap(cairo::LineCap::Round);
   color(cr, ACCENT, 0.72);
@@ -5336,38 +5324,14 @@ pub(crate) fn bar_outline(cr: &Context, height: i32, wide: bool) {
         40.0,
       );
       cr.line_to(right - radius, 40.0);
-      cr.arc(
-        right - radius,
-        40.0 + radius,
-        radius,
-        -std::f64::consts::FRAC_PI_2,
-        0.0,
-      );
+      cr.arc(right - radius, 40.0 + radius, radius, -FRAC_PI_2, 0.0);
     } else {
       cr.line_to(right, f64::from(PANEL_Y));
     }
-    cr.arc(
-      right - radius,
-      bottom - radius,
-      radius,
-      0.0,
-      std::f64::consts::FRAC_PI_2,
-    );
-    cr.arc(
-      left + radius,
-      bottom - radius,
-      radius,
-      std::f64::consts::FRAC_PI_2,
-      std::f64::consts::PI,
-    );
+    cr.arc(right - radius, bottom - radius, radius, 0.0, FRAC_PI_2);
+    cr.arc(left + radius, bottom - radius, radius, FRAC_PI_2, PI);
     if wide {
-      cr.arc(
-        left + radius,
-        40.0 + radius,
-        radius,
-        std::f64::consts::PI,
-        std::f64::consts::PI * 1.5,
-      );
+      cr.arc(left + radius, 40.0 + radius, radius, PI, PI * 1.5);
       cr.line_to(start + wing - 19.0, 40.0);
       cr.curve_to(
         start + wing - 6.0,
@@ -5560,14 +5524,14 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   let bell = f64::from(HISTORY_X + UTILITY_WIDTH / 2);
   cr.set_line_width(1.4);
   cr.new_sub_path();
-  cr.arc(bell, 18.0, 5.0, -std::f64::consts::PI, 0.0);
+  cr.arc(bell, 18.0, 5.0, -PI, 0.0);
   cr.line_to(bell + 5.0, 22.0);
   cr.line_to(bell + 6.0, 24.0);
   cr.line_to(bell - 6.0, 24.0);
   cr.line_to(bell - 5.0, 22.0);
   cr.close_path();
   cr.stroke()?;
-  cr.arc(bell, 26.0, 1.0, 0.0, std::f64::consts::TAU);
+  cr.arc(bell, 26.0, 1.0, 0.0, TAU);
   cr.fill()?;
   if model.do_not_disturb {
     cr.move_to(bell - 8.0, 27.0);
@@ -5576,7 +5540,7 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   }
   if model.history().any(|notice| !notice.seen) {
     color(cr, ACCENT, 1.0);
-    cr.arc(bell + 9.0, 12.0, 2.5, 0.0, std::f64::consts::TAU);
+    cr.arc(bell + 9.0, 12.0, 2.5, 0.0, TAU);
     cr.fill()?;
   }
   icon_color(Panel::Tray, ACCENT);
@@ -5594,13 +5558,7 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     };
     // Starting and stopping dim the dot until the recorder settles.
     color(cr, ERROR, if started_at.is_some() { 1.0 } else { 0.4 });
-    cr.arc(
-      f64::from(RECORDING_X + 9),
-      20.0,
-      4.0,
-      0.0,
-      std::f64::consts::TAU,
-    );
+    cr.arc(f64::from(RECORDING_X + 9), 20.0, 4.0, 0.0, TAU);
     cr.fill()?;
     if let Some(started_at) = started_at {
       color(cr, TEXT, 1.0);
@@ -5615,7 +5573,7 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   icon_color(Panel::Music, model.music_accent());
   let music = f64::from(MUSIC_X + UTILITY_WIDTH / 2);
   cr.new_sub_path();
-  cr.arc(music - 2.0, 24.0, 3.0, 0.0, std::f64::consts::TAU);
+  cr.arc(music - 2.0, 24.0, 3.0, 0.0, TAU);
   cr.fill()?;
   cr.move_to(music + 0.5, 24.0);
   cr.line_to(music + 0.5, 13.0);
