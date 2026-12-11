@@ -1548,6 +1548,10 @@ impl Model {
     })
   }
 
+  pub fn popup_height(&self) -> Option<i32> {
+    self.popup_rows().last().map(|y| y + POPUP_HEIGHT)
+  }
+
   pub fn popup_rows(&self) -> impl Iterator<Item = i32> {
     self
       .popups()
@@ -5241,15 +5245,16 @@ pub fn paint(cr: &Context, model: &Model, layer: Layer) -> cairo::Result<()> {
     return crate::picker::paint(cr, &model.picker, model.opacity);
   }
   if layer == Layer::Popup {
+    let (cards, card_cr) = offscreen(cr, POPUP_WIDTH, model.popup_height().unwrap_or(0))?;
     let pointer = model.popup_at_pointer();
     for (row, (notice, y)) in model.popups().zip(model.popup_rows()).enumerate() {
       let target = pointer
         .filter(|(hovered, _)| *hovered == row)
         .map(|(_, target)| target);
-      cr.save()?;
-      cr.translate(0.0, f64::from(y));
+      card_cr.save()?;
+      card_cr.translate(0.0, f64::from(y));
       paint_popup(
-        cr,
+        &card_cr,
         model,
         notice,
         model.popup_close_hover == Some(notice.id),
@@ -5259,14 +5264,79 @@ pub fn paint(cr: &Context, model: &Model, layer: Layer) -> cairo::Result<()> {
           _ => None,
         },
       )?;
-      cr.restore()?;
+      card_cr.restore()?;
     }
-    return Ok(());
+    drop(card_cr);
+    POPUP_CARDS.set(Some(cards));
+    return paint_countdowns(cr, model);
   }
   if !model.bar_visible && model.volume_feedback.is_none() {
     return Ok(());
   }
   paint_bar(cr, model)
+}
+
+thread_local! {
+  /// The popup cards from the last full popup paint, which only countdown rings change until the
+  /// next one.
+  static POPUP_CARDS: RefCell<Option<ImageSurface>> = RefCell::default();
+}
+
+pub fn forget_popup_cards() {
+  POPUP_CARDS.set(None);
+}
+
+/// Paints the cached popup cards with each countdown's ring over its border.
+fn paint_countdowns(cr: &Context, model: &Model) -> cairo::Result<()> {
+  POPUP_CARDS.with_borrow(|cards| {
+    cards
+      .as_ref()
+      .map_or(Ok(()), |cards| paint_image(cr, cards))
+  })?;
+  let width = POPUP_WIDTH - 1;
+  let height = POPUP_HEIGHT - 1;
+  let radius = POPUP_RADIUS - 0.5;
+  let perimeter = f64::from(2 * (width + height)) - (8.0 - std::f64::consts::TAU) * radius;
+  cr.set_line_width(1.0);
+  cr.set_line_cap(cairo::LineCap::Round);
+  color(cr, ACCENT, 0.72);
+  for (notice, y) in model.popups().zip(model.popup_rows()) {
+    let Some(countdown) = &notice.countdown else {
+      continue;
+    };
+    let fraction = countdown.remaining().as_secs_f64() / countdown.duration.as_secs_f64();
+    if fraction > 0.0 {
+      cr.save()?;
+      cr.translate(0.0, f64::from(y));
+      cr.translate(0.5, 0.5);
+      round(cr, 0, 0, width, height, radius);
+      cr.set_dash(&[perimeter * fraction.min(1.0), perimeter], 0.0);
+      cr.stroke()?;
+      cr.restore()?;
+    }
+  }
+  Ok(())
+}
+
+/// An image of `width` by `height` at `cr`'s scale, with a context painting it in the same units.
+fn offscreen(cr: &Context, width: i32, height: i32) -> cairo::Result<(ImageSurface, Context)> {
+  let scale = cr.matrix().xx();
+  let pixels = |size: i32| (f64::from(size) * scale).ceil() as i32;
+  let image = ImageSurface::create(cairo::Format::ARgb32, pixels(width), pixels(height))?;
+  let context = Context::new(&image)?;
+  context.scale(scale, scale);
+  Ok((image, context))
+}
+
+/// Replaces the untranslated area `cr` paints with an image from `offscreen`.
+fn paint_image(cr: &Context, image: &ImageSurface) -> cairo::Result<()> {
+  let scale = cr.matrix().xx();
+  cr.save()?;
+  cr.scale(1.0 / scale, 1.0 / scale);
+  cr.set_source_surface(image, 0.0, 0.0)?;
+  cr.set_operator(Operator::Source);
+  cr.paint()?;
+  cr.restore()
 }
 
 fn paint_popup(
@@ -5292,19 +5362,8 @@ fn paint_popup(
   round(cr, 0, 0, width, height, radius);
   color(cr, ACCENT, 0.25);
   cr.set_line_width(1.0);
-  cr.stroke_preserve()?;
-  if let Some(countdown) = &notice.countdown {
-    let fraction = countdown.remaining().as_secs_f64() / countdown.duration.as_secs_f64();
-    if fraction > 0.0 {
-      let perimeter = f64::from(2 * (width + height)) - (8.0 - std::f64::consts::TAU) * radius;
-      cr.set_line_cap(cairo::LineCap::Round);
-      cr.set_dash(&[perimeter * fraction.min(1.0), perimeter], 0.0);
-      color(cr, ACCENT, 0.72);
-      cr.stroke()?;
-    }
-  }
+  cr.stroke()?;
   cr.restore()?;
-  cr.new_path();
   let text_x = notice.popup_text_x();
   let header_width = POPUP_CLOSE_X - text_x - 8;
   if let Some(icon) = &notice.image {
@@ -5461,6 +5520,8 @@ pub enum BarRegion {
   Search,
   MusicTitle,
   MusicList,
+  /// The popup countdown rings, over the cards from the last full popup paint.
+  Countdown,
 }
 
 impl BarRegion {
@@ -5488,14 +5549,15 @@ impl BarRegion {
         TAB_END - LIST_Y,
       ),
       Self::Search => (left - 3, LIST_Y, PLAYER_X - left - 5, 30),
+      Self::Countdown => (0, 0, POPUP_WIDTH, model.popup_height().unwrap_or(0)),
     }
   }
 
   pub fn paint(self, cr: &Context, model: &Model) -> cairo::Result<()> {
+    if self == Self::Countdown {
+      return paint_countdowns(cr, model);
+    }
     if self == Self::Header {
-      cr.set_operator(Operator::Clear);
-      cr.paint()?;
-      cr.set_operator(Operator::Over);
       paint_bar_background(cr, model)?;
       return paint_bar_header(cr, model);
     }
@@ -5513,7 +5575,7 @@ impl BarRegion {
         let left = MUSIC_LEFT;
         paint_search_field(cr, model, left, PLAYER_X - left - 8)
       }
-      Self::Header => unreachable!(),
+      Self::Header | Self::Countdown => unreachable!(),
     }
   }
 }
@@ -5526,16 +5588,15 @@ thread_local! {
   static BAR_BACKGROUND: RefCell<Option<(BackgroundKey, ImageSurface)>> = RefCell::default();
 }
 
-/// Paints onto a cleared, untranslated bar surface.
+/// Replaces what the untranslated bar surface shows with its background.
 fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
   let height = model.bar_height();
-  let scale = cr.matrix().xx();
   let key = (
     height,
     model.wide_panel(),
     model.bar_background(),
     model.opacity.to_bits(),
-    scale.to_bits(),
+    cr.matrix().xx().to_bits(),
   );
   let image = BAR_BACKGROUND.with_borrow_mut(|cache| {
     if let Some((cached, image)) = cache
@@ -5543,14 +5604,7 @@ fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
     {
       return Ok::<_, cairo::Error>(image.clone());
     }
-    let pixels = |size: i32| (f64::from(size) * scale).ceil() as i32;
-    let image = ImageSurface::create(
-      cairo::Format::ARgb32,
-      pixels(WIDTH),
-      pixels(height + SHADOW_DEPTH),
-    )?;
-    let cr = Context::new(&image)?;
-    cr.scale(scale, scale);
+    let (image, cr) = offscreen(cr, WIDTH, height + SHADOW_DEPTH)?;
     bar_outline(&cr, height, key.1);
     let outline = cr.copy_path()?;
     cr.save()?;
@@ -5575,11 +5629,7 @@ fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
     *cache = Some((key, image.clone()));
     Ok(image)
   })?;
-  cr.save()?;
-  cr.scale(1.0 / scale, 1.0 / scale);
-  cr.set_source_surface(&image, 0.0, 0.0)?;
-  cr.paint()?;
-  cr.restore()
+  paint_image(cr, &image)
 }
 
 fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {

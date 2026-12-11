@@ -402,6 +402,7 @@ impl Desktop {
 
   fn close_popup(&mut self) {
     self.popup = None;
+    ui::forget_popup_cards();
     if self.target == Some(Layer::Popup) {
       self.target = None;
       if self.model.borrow_mut().hover_popup(None) {
@@ -636,12 +637,7 @@ impl Desktop {
   pub fn draw_pending(&mut self) -> Result<bool> {
     self.ensure_bar();
     self.update_search_focus();
-    let popup_height = self
-      .model
-      .borrow()
-      .popup_rows()
-      .last()
-      .map(|y| y + POPUP_HEIGHT);
+    let popup_height = self.model.borrow().popup_height();
     if let Some(height) = popup_height {
       let wanted = (POPUP_WIDTH, height);
       if let Some(popup) = &mut self.popup {
@@ -1427,7 +1423,7 @@ impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
           }
         }
       }
-      Layer::Popup => surface.dirty |= model.timed_popups(),
+      Layer::Popup if model.timed_popups() => surface.damage.add(ui::BarRegion::Countdown),
       Layer::Picker if model.picker.animate(now) => {
         surface.dirty = true;
         drop(model);
