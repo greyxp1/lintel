@@ -698,12 +698,7 @@ impl Controller {
         picker.back();
         drop(model);
         (self.refresh)();
-        background(self, clipboard::wipe, move |controller, result| {
-          if let Err(error) = result {
-            controller.notify("Could not wipe clipboard history", error);
-            controller.load_clips();
-          }
-        });
+        self.attempt("Could not wipe clipboard history", true, clipboard::wipe);
       }
       (Step::Actions(..), _) => {
         if let Some(index) = selected {
@@ -742,15 +737,9 @@ impl Controller {
         picker.close();
         drop(model);
         (self.refresh)();
-        background(
-          self,
-          move || clipboard::select(id),
-          move |controller, result| {
-            if let Err(error) = result {
-              controller.notify("Could not copy clipboard entry", error);
-            }
-          },
-        );
+        self.attempt("Could not copy clipboard entry", false, move || {
+          clipboard::select(id)
+        });
       }
       (Step::List, Mode::Passwords) => {
         let Some(login) = selected.and_then(|index| picker.logins.get(index)) else {
@@ -789,15 +778,9 @@ impl Controller {
     picker.unmapped = Some(unmapped);
     drop(model);
     (self.refresh)();
-    background(
-      self,
-      move || vault::perform(action, &id, &wait),
-      move |controller, result| {
-        if let Err(error) = result {
-          controller.notify("Password picker", error);
-        }
-      },
-    );
+    self.attempt("Password picker", false, move || {
+      vault::perform(action, &id, &wait)
+    });
   }
 
   /// Reads text from the clipboard into the query of the picker session that asked for it.
@@ -844,16 +827,9 @@ impl Controller {
     drop(model);
     (self.refresh)();
     self.previews();
-    background(
-      self,
-      move || clipboard::delete(id),
-      move |controller, result| {
-        if let Err(error) = result {
-          controller.notify("Could not delete clipboard entry", error);
-          controller.load_clips();
-        }
-      },
-    );
+    self.attempt("Could not delete clipboard entry", true, move || {
+      clipboard::delete(id)
+    });
   }
 
   /// Serializes launch-history writes so an older snapshot cannot overwrite a newer launch.
@@ -1198,6 +1174,23 @@ impl Controller {
         drop(model);
         if showing {
           (controller.refresh)();
+        }
+      }
+    });
+  }
+
+  /// Runs `work` in the background and reports its error, reloading the clipboard when `reload`.
+  fn attempt(
+    self: &Rc<Self>,
+    summary: &'static str,
+    reload: bool,
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+  ) {
+    background(self, work, move |controller, result| {
+      if let Err(error) = result {
+        controller.notify(summary, error);
+        if reload {
+          controller.load_clips();
         }
       }
     });
