@@ -418,7 +418,7 @@ impl Signature {
     let size = (out.len() - 48) as u32;
     out[8..12].copy_from_slice(&size.to_le_bytes());
     out[52..56].copy_from_slice(&size.to_le_bytes());
-    let checksum = crc32(&out[8..]);
+    let checksum = crc32fast::hash(&out[8..]);
     out[4..8].copy_from_slice(&checksum.to_le_bytes());
     out
   }
@@ -449,12 +449,4 @@ fn fft(buffer: &mut [(f32, f32)], twiddles: &[(f32, f32)]) {
     }
     half *= 2;
   }
-}
-
-fn crc32(data: &[u8]) -> u32 {
-  !data.iter().fold(!0, |crc, &byte| {
-    (0..8).fold(crc ^ u32::from(byte), |crc, _| {
-      (crc >> 1) ^ (0xedb88320 & (crc & 1).wrapping_neg())
-    })
-  })
 }

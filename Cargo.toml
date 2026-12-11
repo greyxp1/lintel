@@ -8,6 +8,7 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "ze
 async-channel = "2.5"
 cairo-rs = "0.21.5"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+crc32fast = "1.5"
 gio = { version = "0.21.5", features = ["v2_72"] }
 gob = "0.1"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
