@@ -688,10 +688,7 @@ def main():
                     visitor = client.base_headers.get("X-Goog-Visitor-Id")
                     if visitor and not headers.get("X-Goog-Visitor-Id"):
                         headers["X-Goog-Visitor-Id"] = visitor
-                        try:
-                            save_json(SESSION, headers)
-                        except OSError:
-                            pass
+                        save_cache(SESSION, headers)
                 if lyric_path is not None:
                     keep_lyrics(lyric_path, result)
                 print(json.dumps(result, ensure_ascii=False))
