@@ -185,8 +185,7 @@ fn peer<R: std::io::Read>(input: &mut StreamDeserializer<R>) -> MediaResult<Peer
     .ok_or_else(|| "ytmd protocol 2 is required".into())
 }
 
-fn subscribe(socket: &Path, updates: &async_channel::Sender<Track>) -> MediaResult<()> {
-  let stream = UnixStream::connect(socket)?;
+fn subscribe(stream: UnixStream, updates: &async_channel::Sender<Track>) -> MediaResult<()> {
   stream.set_read_timeout(Some(Duration::from_secs(2)))?;
   stream.set_write_timeout(Some(Duration::from_secs(2)))?;
   StreamSerializer::new_with_write(&stream).serialize(&greeting(2, true))?;
@@ -281,13 +280,16 @@ pub fn subscribe_tracks(socket: std::path::PathBuf) -> async_channel::Receiver<T
       run_control(&["daemon", "start"]);
     }
     loop {
-      if let Err(error) = subscribe(&socket, &updates)
-        && socket.exists()
-      {
-        eprintln!("Music connection: {error}");
-      }
-      if updates.send_blocking(Track::default()).is_err() {
-        return;
+      // Only a lost connection clears the track, so retries while the player is closed stay quiet.
+      if let Ok(stream) = UnixStream::connect(&socket) {
+        if let Err(error) = subscribe(stream, &updates)
+          && socket.exists()
+        {
+          eprintln!("Music connection: {error}");
+        }
+        if updates.send_blocking(Track::default()).is_err() {
+          return;
+        }
       }
       thread::sleep(Duration::from_secs(2));
     }
