@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cairo::{Context, Format, ImageSurface};
-use memmap2::MmapMut;
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
   wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
@@ -30,6 +30,21 @@ use crate::scroll::Delta;
 use crate::ui::{self, Action, HEIGHT, Layer, Model, POPUP_HEIGHT, POPUP_WIDTH, WIDTH};
 
 const CARET_PERIOD: Duration = Duration::from_millis(500);
+
+/// A shared memory mapping that cairo draws into.
+struct Pixels(&'static mut [u8]);
+
+impl AsMut<[u8]> for Pixels {
+  fn as_mut(&mut self) -> &mut [u8] {
+    self.0
+  }
+}
+
+impl Drop for Pixels {
+  fn drop(&mut self) {
+    let _ = unsafe { munmap(self.0.as_mut_ptr().cast(), self.0.len()) };
+  }
+}
 
 struct Buffer {
   handle: wl_buffer::WlBuffer,
@@ -916,7 +931,17 @@ impl Desktop {
         let file = memfd_create(c"lintel", MemfdFlags::CLOEXEC)?;
         ftruncate(&file, bytes as u64)?;
         // Each mapping is written only after the compositor releases its buffer.
-        let pixels = unsafe { MmapMut::map_mut(&file)? };
+        let pixels = unsafe {
+          let data = mmap(
+            std::ptr::null_mut(),
+            bytes as usize,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::SHARED,
+            &file,
+            0,
+          )?;
+          Pixels(std::slice::from_raw_parts_mut(data.cast(), bytes as usize))
+        };
         let pool = shm.create_pool(file.as_fd(), bytes, qh, ());
         let handle = pool.create_buffer(
           0,
