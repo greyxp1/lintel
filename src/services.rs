@@ -474,14 +474,10 @@ impl Services {
 
   /// Drops inbox notices under `prefix` whose keys are no longer live upstream.
   pub fn reconcile_local(self: &Rc<Self>, prefix: &str, live: &HashSet<String>) {
-    let mut gone = Vec::new();
-    self.local.borrow_mut().retain(|id, local| {
-      let keep = !local.key.starts_with(prefix) || live.contains(&local.key);
-      if !keep {
-        gone.push(*id);
-      }
-      keep
-    });
+    let gone: Vec<_> = (self.local.borrow_mut())
+      .extract_if(|_, local| local.key.starts_with(prefix) && !live.contains(&local.key))
+      .map(|(id, _)| id)
+      .collect();
     if gone.is_empty() {
       return;
     }
@@ -836,16 +832,12 @@ impl Services {
   }
 
   fn remove_items(&self, name: &str, owner: &str) {
-    let mut records = self.items.borrow_mut();
-    let mut removed = Vec::new();
-    records.retain(|item| {
-      if item.address.name == name || (name.starts_with(':') && item.owner == owner) {
-        removed.push(item.address.clone());
-        false
-      } else {
-        true
-      }
-    });
+    let removed: Vec<_> = (self.items.borrow_mut())
+      .extract_if(.., |item| {
+        item.address.name == name || (name.starts_with(':') && item.owner == owner)
+      })
+      .map(|item| item.address)
+      .collect();
     if removed.is_empty() {
       return;
     }
