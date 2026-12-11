@@ -4554,6 +4554,29 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   calendar_chevron(cr, model, header.next, true)
 }
 
+/// Paints a day of the month centered in a `width` wide cell, on an accent circle `size` across
+/// when it is today and otherwise in `ink`.
+fn day_number(
+  cr: &Context,
+  date: &DateTime,
+  (x, y, width, size): (i32, i32, i32, i32),
+  today: bool,
+  (rgb, alpha): (u32, f64),
+) -> cairo::Result<()> {
+  let weight = if today {
+    let circle = (x + (width - size) / 2, y, size, size);
+    fill_round(cr, circle, f64::from(size / 2), ACCENT, 1.0)?;
+    color(cr, 0x1e1e2e, 1.0);
+    Bold
+  } else {
+    color(cr, rgb, alpha);
+    Normal
+  };
+  let text = date.day_of_month().to_string();
+  label_middle(cr, &text, (x, y, width, size), 12, weight, Center);
+  Ok(())
+}
+
 fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
   paint_calendar_header(cr, model)?;
   if model.calendar_view == CalendarView::Week {
@@ -4590,22 +4613,14 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
     let circle_x = x + (CALENDAR_CELL - CALENDAR_DAY) / 2;
     let circle_y = y + 2;
     let radius = f64::from(CALENDAR_DAY / 2);
-    if day == today {
-      fill_round(
-        cr,
-        (circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY),
-        radius,
-        ACCENT,
-        1.0,
-      )?;
-    } else if day == selected {
+    if day == selected && day != today {
       round(cr, circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY, radius);
       color(cr, ACCENT, 0.18);
       cr.fill_preserve()?;
       color(cr, ACCENT, 0.9);
       cr.set_line_width(1.5);
       cr.stroke()?;
-    } else if model.hovering(x, y, CALENDAR_CELL, CALENDAR_ROW) {
+    } else if day != today && model.hovering(x, y, CALENDAR_CELL, CALENDAR_ROW) {
       fill_round(
         cr,
         (circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY),
@@ -4614,19 +4629,9 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
         0.12,
       )?;
     }
-    let weight = if day == today {
-      color(cr, 0x1e1e2e, 1.0);
-      Bold
-    } else if current {
-      color(cr, TEXT, 1.0);
-      Normal
-    } else {
-      color(cr, DIM, 0.45);
-      Normal
-    };
-    let text = date.day_of_month().to_string();
+    let ink = if current { (TEXT, 1.0) } else { (DIM, 0.45) };
     let rect = (x, circle_y, CALENDAR_CELL, CALENDAR_DAY);
-    label_middle(cr, &text, rect, 12, weight, Center);
+    day_number(cr, &date, rect, day == today, ink)?;
     let mut colors = Vec::with_capacity(3);
     for entry in model.day_events(day) {
       if !colors.contains(&entry.color) {
@@ -4844,31 +4849,8 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     let Some(date) = crate::calendar::date(day) else {
       continue;
     };
-    let weight = if day == today {
-      let circle_x = x + (WEEK_COLUMN - WEEK_DATE) / 2;
-      let radius = f64::from(WEEK_DATE / 2);
-      fill_round(
-        cr,
-        (circle_x, WEEK_DATE_Y, WEEK_DATE, WEEK_DATE),
-        radius,
-        ACCENT,
-        1.0,
-      )?;
-      color(cr, 0x1e1e2e, 1.0);
-      Bold
-    } else {
-      color(cr, TEXT, 1.0);
-      Normal
-    };
     let rect = (x, WEEK_DATE_Y, WEEK_COLUMN, WEEK_DATE);
-    label_middle(
-      cr,
-      &date.day_of_month().to_string(),
-      rect,
-      12,
-      weight,
-      Center,
-    );
+    day_number(cr, &date, rect, day == today, (TEXT, 1.0))?;
   }
   for chip in &model.week_chips().0 {
     paint_week_item(cr, model, chip, 0, hovered)?;
