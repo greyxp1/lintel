@@ -451,7 +451,11 @@ async fn supervise_replay(
 
 /// Runs `gsr-cli`, returning its trimmed output when it succeeds in time.
 async fn gsr_cli(socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-  let mut argv = vec![OsStr::new("gsr-cli"), OsStr::new("-ipc"), socket.as_os_str()];
+  let mut argv = vec![
+    OsStr::new("gsr-cli"),
+    OsStr::new("-ipc"),
+    socket.as_os_str(),
+  ];
   argv.extend(args.iter().map(OsStr::new));
   let child = gio::Subprocess::newv(
     &argv,
