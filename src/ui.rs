@@ -3829,17 +3829,12 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
       continue;
     }
     let active = marker.filter(|marker| marker.row == row_index);
-    let top = y.floor() as i32;
-    let bottom = (y + f64::from(height)).ceil() as i32;
-    let hovered = current.is_some()
-      && model.hovering(
-        LYRICS_LEFT,
-        top.max(LYRICS_TOP),
-        LYRICS_WIDTH,
-        bottom.min(LYRICS_BOTTOM) - top.max(LYRICS_TOP),
-      );
+    // The row's visible top and bottom.
+    let top = (y.floor() as i32).max(LYRICS_TOP);
+    let bottom = ((y + f64::from(height)).ceil() as i32).min(LYRICS_BOTTOM);
+    let hovered = current.is_some() && model.hovering(LYRICS_LEFT, top, LYRICS_WIDTH, bottom - top);
     match row {
-      LyricRow::Break { start, end } => {
+      LyricRow::Break { end, .. } => {
         let center_x = f64::from(LYRICS_LEFT + LYRICS_WIDTH / 2);
         let center_y = y + 17.0;
         let past = elapsed >= end;
@@ -3866,14 +3861,6 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
             color(cr, TEXT, alpha);
             paint_music_note(cr, note_x, center_y, 30.0)?;
           }
-        }
-        if bottom > LYRICS_TOP {
-          hits.push((
-            top.max(LYRICS_TOP),
-            bottom.min(LYRICS_BOTTOM),
-            start,
-            row_index,
-          ));
         }
       }
       LyricRow::Line(index) => {
@@ -3928,17 +3915,12 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
         color(cr, ink, alpha);
         cr.move_to(f64::from(LYRICS_LEFT), y);
         pangocairo::functions::show_layout(cr, &layout);
-        if let Some(start) = line.start
-          && bottom > LYRICS_TOP
-        {
-          hits.push((
-            top.max(LYRICS_TOP),
-            bottom.min(LYRICS_BOTTOM),
-            start,
-            row_index,
-          ));
-        }
       }
+    }
+    if let Some(start) = row.start(&model.lyrics.lines)
+      && bottom > LYRICS_TOP
+    {
+      hits.push((top, bottom, start, row_index));
     }
     y += f64::from(height);
   }
