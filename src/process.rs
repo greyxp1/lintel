@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 use std::process::{Command, Output, Stdio};
 
 pub fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -48,6 +48,22 @@ pub fn stdout(program: &str, output: Output) -> Result<Vec<u8>, String> {
         .map_or_else(|| format!("{program} failed"), str::to_owned),
     )
   }
+}
+
+/// Downloads `url` with curl, giving up after six seconds or `max_size` bytes.
+pub fn download(url: &str, max_size: &str, args: &[&str]) -> io::Result<Output> {
+  Command::new("curl")
+    .args([
+      "--fail",
+      "--silent",
+      "--max-time",
+      "6",
+      "--max-filesize",
+      max_size,
+    ])
+    .args(args)
+    .args(["--", url])
+    .output()
 }
 
 pub fn copy(data: &[u8], args: &[&str]) -> Result<(), String> {

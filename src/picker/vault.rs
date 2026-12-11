@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::Haystack;
 use crate::media::{Art, decode_art};
 use crate::pinentry::{Prompt, Socket};
-use crate::process::{copy, output, run};
+use crate::process::{copy, download, output, run};
 
 // Typing starts once the compositor confirms the unmap, or after this if it never does.
 const UNMAP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -146,22 +146,8 @@ pub fn favicon(host: &str, size: u32) -> Favicon {
     }
     let _ = fs::remove_file(&path);
   }
-  let Ok(response) = Command::new("curl")
-    .args([
-      "--fail",
-      "--silent",
-      "--max-time",
-      "6",
-      "--max-filesize",
-      "524288",
-      "--write-out",
-      "%{stderr}%{http_code}",
-      "--",
-      &format!("https://icons.bitwarden.net/{host}/icon.png"),
-    ])
-    .stdin(Stdio::null())
-    .output()
-  else {
+  let url = format!("https://icons.bitwarden.net/{host}/icon.png");
+  let Ok(response) = download(&url, "524288", &["--write-out", "%{stderr}%{http_code}"]) else {
     return Favicon::Unreachable;
   };
   if !response.status.success() {

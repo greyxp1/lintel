@@ -933,22 +933,9 @@ pub fn artwork(url: &str, size: u32) -> Option<Art> {
     }
     url.push_str(&format!("=w{size}-h{size}-rj"));
   }
-  let response = Command::new("curl")
-    .args([
-      "--fail",
-      "--silent",
-      "--max-time",
-      "6",
-      "--max-filesize",
-      "2097152",
-      "--",
-      &url,
-    ])
-    .output()
-    .ok()?;
-  if !response.status.success() {
-    return None;
-  }
+  let response = crate::process::download(&url, "2097152", &[])
+    .ok()
+    .filter(|response| response.status.success())?;
   decode_art(response.stdout, size)
 }
 
