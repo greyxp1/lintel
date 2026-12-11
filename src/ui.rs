@@ -3327,6 +3327,10 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   if fade {
     cr.push_group();
   }
+  let empty = |text, y, size| {
+    color(cr, DIM, 1.0);
+    label(cr, text, (left, y + 7, width), size, Normal, Left);
+  };
   let search_highlight = |row, y| -> cairo::Result<()> {
     if model.search_row == Some(row) || model.hovering(left - 4, y, width + 4, RESULTS_ROW - 2) {
       fill_round(
@@ -3342,15 +3346,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   match model.music_tab {
     MusicTab::Playlists => {
       if model.playlists.is_empty() && !model.playlist_busy {
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          "No saved playlists",
-          (left, LIST_Y + 7, width),
-          12,
-          Normal,
-          Left,
-        );
+        empty("No saved playlists", LIST_Y, 12);
       }
       paint_scrolled(
         cr,
@@ -3394,15 +3390,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     MusicTab::Queue => {
       if model.count() == 0 {
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          "Queue empty",
-          (left, LIST_Y + 7, width),
-          12,
-          Normal,
-          Left,
-        );
+        empty("Queue empty", LIST_Y, 12);
       }
       paint_scrolled(
         cr,
@@ -3494,15 +3482,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         },
       )?;
       if model.count() == 0 {
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          "No saved playlists to add to",
-          (left, RESULTS_Y + 7, width),
-          14,
-          Normal,
-          Left,
-        );
+        empty("No saved playlists to add to", RESULTS_Y, 14);
       }
     }
     MusicTab::Search => {
@@ -3690,34 +3670,23 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
   hits.clear();
   if let Some(status) = &model.lyrics_status {
     let center_y = LYRICS_TOP + (LYRICS_BOTTOM - LYRICS_TOP) / 2;
-    if model.lyrics.instrumental {
+    let y = if model.lyrics.instrumental {
       color(cr, model.music_accent(), 0.85);
-      paint_music_note(
-        cr,
-        f64::from(LYRICS_LEFT + LYRICS_WIDTH / 2),
-        f64::from(center_y - 26),
-        44.0,
-      )?;
-      color(cr, DIM, 1.0);
-      label(
-        cr,
-        status,
-        (LYRICS_LEFT, center_y + 8, LYRICS_WIDTH),
-        19,
-        Normal,
-        Center,
-      );
+      let x = f64::from(LYRICS_LEFT + LYRICS_WIDTH / 2);
+      paint_music_note(cr, x, f64::from(center_y - 26), 44.0)?;
+      center_y + 8
     } else {
-      color(cr, DIM, 1.0);
-      label(
-        cr,
-        status,
-        (LYRICS_LEFT, center_y - 14, LYRICS_WIDTH),
-        19,
-        Normal,
-        Center,
-      );
-    }
+      center_y - 14
+    };
+    color(cr, DIM, 1.0);
+    label(
+      cr,
+      status,
+      (LYRICS_LEFT, y, LYRICS_WIDTH),
+      19,
+      Normal,
+      Center,
+    );
     return Ok(());
   }
   let rows = lyric_rows(&model.lyrics.lines);
