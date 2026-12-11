@@ -3188,7 +3188,9 @@ fn identify_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
   cr.stroke()
 }
 
-fn paint_search_field(cr: &Context, model: &Model, left: i32, width: i32) -> cairo::Result<()> {
+fn paint_search_field(cr: &Context, model: &Model) -> cairo::Result<()> {
+  let left = MUSIC_LEFT;
+  let width = PLAYER_X - left - 8;
   fill_round(cr, (left - 3, LIST_Y, width + 3, 30), 6.0, 0x313244, 1.0)?;
   color(cr, TEXT, 1.0);
   let query = if model.search_query.is_empty() {
@@ -3463,7 +3465,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       }
     }
     MusicTab::Search => {
-      paint_search_field(cr, model, left, width)?;
+      paint_search_field(cr, model)?;
       if let Some(status) = &model.search_status {
         color(cr, DIM, 1.0);
         label(cr, status, (left, RESULTS_Y, width), 11, Normal, Left);
@@ -5283,10 +5285,7 @@ impl BarRegion {
       Self::Lyrics | Self::LyricRow(_) => paint_lyrics(cr, model),
       Self::MusicTitle => player_title(cr, model),
       Self::MusicList | Self::MusicRow => paint_music_library(cr, model),
-      Self::Search => {
-        let left = MUSIC_LEFT;
-        paint_search_field(cr, model, left, PLAYER_X - left - 8)
-      }
+      Self::Search => paint_search_field(cr, model),
       Self::Header | Self::Countdown => unreachable!(),
     }
   }
