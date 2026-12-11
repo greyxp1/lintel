@@ -96,6 +96,9 @@ fn search(display: &Rc<Display>, found: &Match) {
   if opening {
     crate::watch_music_clock(display);
     crate::fetch_art(display);
+    if !display.model.borrow().track.playing {
+      crate::refresh_active(display);
+    }
   }
   crate::search_music(query, display);
 }

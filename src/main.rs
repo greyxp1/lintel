@@ -513,6 +513,9 @@ fn run() -> Result<()> {
             if display.model.borrow().signed_in {
               fetch_lyrics(display);
             }
+            if !display.model.borrow().track.playing {
+              refresh_active(display);
+            }
 
             let mut state = display.model.borrow_mut();
             if state.library_refreshing
@@ -817,6 +820,7 @@ async fn watch_tracks(
     let queue_changed = state.track.queue_index != next.queue_index
       || !std::sync::Arc::ptr_eq(&state.track.queue_songs, &next.queue_songs);
     let track_changed = state.track.id != next.id;
+    let resumed = !state.track.playing && next.playing;
     let lyric_metadata_loaded = !state.track.has_lyric_metadata() && next.has_lyric_metadata();
     if !restore_attempted && next.has_track() && !next.queue.is_empty() {
       restore_attempted = true;
@@ -880,6 +884,9 @@ async fn watch_tracks(
       });
     }
     drop(state);
+    if resumed {
+      refresh_active(&display);
+    }
     if lyrics {
       fetch_lyrics(&display);
     }
@@ -1455,10 +1462,21 @@ fn fetch_small_covers(display: &Rc<Display>) {
 
 fn watch_playlist(display: Rc<Display>, epoch: u64, delay: u32) {
   glib::timeout_add_seconds_local_once(delay, move || {
-    if display.model.borrow().playlist_epoch != epoch {
+    let state = display.model.borrow();
+    if state.playlist_epoch != epoch {
       return;
     }
-    refresh_active(&display);
+    // A paused queue that no panel shows catches up when playback resumes or the panel opens.
+    let unseen = !state.track.playing
+      && state.panel != Panel::Music
+      && state
+        .selected_playlist
+        .as_ref()
+        .is_some_and(|active| !active.partial);
+    drop(state);
+    if !unseen {
+      refresh_active(&display);
+    }
     watch_playlist(display, epoch, 15);
   });
 }
