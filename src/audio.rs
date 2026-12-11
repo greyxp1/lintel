@@ -393,25 +393,19 @@ pub fn route_worker() -> (
             retry = 0;
           }
           Ok(false) if retry > 1 => retry -= 1,
-          Ok(false) => {
+          failed => {
             links.clear();
             active = None;
             retry = 0;
+            let error = failed.map_or_else(
+              |error| error.to_string(),
+              |_| "Music microphone ports did not connect".into(),
+            );
             let _ = report.force_send(RouteStatus {
               enabled: false,
               revision,
-              error: Some("Music microphone ports did not connect".into()),
+              error: Some(error),
             });
-          }
-          Err(error) => {
-            links.clear();
-            let _ = report.force_send(RouteStatus {
-              enabled: false,
-              revision,
-              error: Some(error.to_string()),
-            });
-            active = None;
-            retry = 0;
           }
         }
       }
