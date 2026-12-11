@@ -2780,16 +2780,50 @@ pub(crate) fn label(
   label_lines(cr, text, rect, size, weight, align, 1);
 }
 
+/// Paints a one-line label vertically centered in the `height` below `y`.
+fn label_middle(
+  cr: &Context,
+  text: &str,
+  (x, y, width, height): (i32, i32, i32, i32),
+  size: i32,
+  weight: Weight,
+  align: Alignment,
+) {
+  let text_height = label_layout(cr, text, width, size, weight, align, 1)
+    .pixel_size()
+    .1;
+  let y = y + (height - text_height) / 2;
+  label(cr, text, (x, y, width), size, weight, align);
+}
+
 pub(crate) fn label_lines(
   cr: &Context,
   text: &str,
-  rect: (i32, i32, i32),
+  (x, y, width): (i32, i32, i32),
   size: i32,
   weight: Weight,
   align: Alignment,
   lines: i32,
 ) {
-  let (x, y, width) = rect;
+  let layout = label_layout(cr, text, width, size, weight, align, lines);
+  let mut x = f64::from(x);
+  if width == 0 {
+    x -= f64::from(layout.pixel_size().0) / 2.0;
+  }
+  cr.move_to(x, f64::from(y));
+  pangocairo::functions::show_layout(cr, &layout);
+}
+
+/// A label's layout, ellipsized to `width` unless it is zero, and cached unless its text is long.
+fn label_layout(
+  cr: &Context,
+  text: &str,
+  width: i32,
+  size: i32,
+  weight: Weight,
+  align: Alignment,
+  lines: i32,
+) -> pango::Layout {
   let create = || {
     let layout = text_layout(cr, text, size, weight);
     if width != 0 {
@@ -2803,17 +2837,8 @@ pub(crate) fn label_lines(
     }
     layout
   };
-  let paint = |layout: &pango::Layout| {
-    let mut x = f64::from(x);
-    if width == 0 {
-      x -= f64::from(layout.pixel_size().0) / 2.0;
-    }
-    cr.move_to(x, f64::from(y));
-    pangocairo::functions::show_layout(cr, layout);
-  };
   if text.len() > 1024 {
-    paint(&create());
-    return;
+    return create();
   }
   // Lintel paints with a uniform output scale and optional translation.
   let key = LabelKey {
@@ -2826,17 +2851,11 @@ pub(crate) fn label_lines(
     lines,
   };
   LABEL_LAYOUTS.with_borrow_mut(|layouts| {
-    if let Some(layout) = layouts.get(&key) {
-      paint(layout);
-    } else {
-      if layouts.len() == 256 {
-        layouts.clear();
-      }
-      let layout = create();
-      paint(&layout);
-      layouts.insert(key, layout);
+    if layouts.len() == 256 && !layouts.contains_key(&key) {
+      layouts.clear();
     }
-  });
+    layouts.entry(key).or_insert_with(create).clone()
+  })
 }
 
 pub(crate) fn picture(
@@ -2863,7 +2882,7 @@ pub(crate) fn picture(
     color(cr, 0x313244, 1.0);
     cr.paint()?;
     color(cr, DIM, 1.0);
-    let layout = text_layout(cr, symbol, 15, Normal);
+    let layout = label_layout(cr, symbol, 0, 15, Normal, Left, 1);
     let (ink, _) = layout.pixel_extents();
     cr.move_to(
       f64::from(x - ink.x()) + f64::from(size - ink.width()) / 2.0,
@@ -3102,24 +3121,7 @@ fn marquee(
   started: Option<Instant>,
 ) -> cairo::Result<bool> {
   let (x, y, width) = rect;
-  let layout = LABEL_LAYOUTS.with_borrow_mut(|layouts| {
-    let key = LabelKey {
-      text: text.to_owned(),
-      size,
-      weight,
-      width: -1,
-      align: Left,
-      scale: cr.matrix().xx().to_bits(),
-      lines: 1,
-    };
-    if layouts.len() >= 256 {
-      layouts.clear();
-    }
-    layouts
-      .entry(key)
-      .or_insert_with(|| text_layout(cr, text, size, weight))
-      .clone()
-  });
+  let layout = label_layout(cr, text, 0, size, weight, Left, 1);
   let (measured, height) = layout.pixel_size();
   if measured <= width {
     let x = if centered {
@@ -4429,7 +4431,9 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         cr.fill()?;
       }
       let weight = if selected { Semibold } else { Normal };
-      let (text_width, text_height) = text_layout(cr, name, 12, weight).pixel_size();
+      let text_width = label_layout(cr, name, 0, 12, weight, Center, 1)
+        .pixel_size()
+        .0;
       color(
         cr,
         match (selected, hovered) {
@@ -4439,18 +4443,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         },
         1.0,
       );
-      label(
-        cr,
-        name,
-        (
-          x,
-          HISTORY_TAB_Y + (HISTORY_TAB_HEIGHT - text_height) / 2,
-          width,
-        ),
-        12,
-        weight,
-        Center,
-      );
+      let rect = (x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
+      label_middle(cr, name, rect, 12, weight, Center);
       if model.has_unseen(section) {
         color(cr, ACCENT, 1.0);
         cr.arc(
@@ -4474,19 +4468,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         if hovered { 0.15 } else { 0.07 },
       )?;
       color(cr, if hovered { TEXT } else { DIM }, 1.0);
-      let text_height = text_layout(cr, "Clear", 12, Semibold).pixel_size().1;
-      label(
-        cr,
-        "Clear",
-        (
-          HISTORY_TAB_X,
-          y + (CLEAR_HEIGHT - text_height) / 2,
-          HISTORY_TRACK_WIDTH,
-        ),
-        12,
-        Semibold,
-        Center,
-      );
+      let rect = (HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT);
+      label_middle(cr, "Clear", rect, 12, Semibold, Center);
     }
     let clip = (
       PANEL_X,
@@ -4593,22 +4576,10 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
   }
   if model.count() == 0 {
     if model.panel == Panel::History {
-      let text = "No notifications";
-      let height = text_layout(cr, text, 13, Normal).pixel_size().1;
       let top = HISTORY_TAB_Y + HISTORY_TAB_HEIGHT;
+      let rect = (left, top, PANEL_WIDTH - 24, model.panel_bottom() - top);
       color(cr, DIM, 0.75);
-      label(
-        cr,
-        text,
-        (
-          left,
-          (top + model.panel_bottom() - height) / 2,
-          PANEL_WIDTH - 24,
-        ),
-        13,
-        Normal,
-        Center,
-      );
+      label_middle(cr, "No notifications", rect, 13, Normal, Center);
     } else {
       color(cr, DIM, 1.0);
       label(
@@ -4653,14 +4624,13 @@ fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo
 fn header_label(
   cr: &Context,
   text: &str,
-  rect: (i32, i32),
+  (x, width): (i32, i32),
   size: i32,
   weight: Weight,
   align: Alignment,
 ) {
-  let height = text_layout(cr, text, size, weight).pixel_size().1;
-  let y = CALENDAR_NAV_Y + (CALENDAR_NAV_SIZE - height) / 2;
-  label(cr, text, (rect.0, y, rect.1), size, weight, align);
+  let rect = (x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE);
+  label_middle(cr, text, rect, size, weight, align);
 }
 
 fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
@@ -4804,15 +4774,8 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       Normal
     };
     let text = date.day_of_month().to_string();
-    let height = text_layout(cr, &text, 12, weight).pixel_size().1;
-    label(
-      cr,
-      &text,
-      (x, circle_y + (CALENDAR_DAY - height) / 2, CALENDAR_CELL),
-      12,
-      weight,
-      Center,
-    );
+    let rect = (x, circle_y, CALENDAR_CELL, CALENDAR_DAY);
+    label_middle(cr, &text, rect, 12, weight, Center);
     let mut colors = Vec::with_capacity(3);
     for entry in model.day_events(day) {
       if !colors.contains(&entry.color) {
@@ -4845,17 +4808,9 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
   );
   cr.fill()?;
   if model.count() == 0 {
-    let text = "No events";
-    let height = text_layout(cr, text, 13, Normal).pixel_size().1;
     color(cr, DIM, 0.75);
-    label(
-      cr,
-      text,
-      (left, AGENDA_Y + (AGENDA_ROW - height) / 2, PANEL_WIDTH - 24),
-      13,
-      Normal,
-      Center,
-    );
+    let rect = (left, AGENDA_Y, PANEL_WIDTH - 24, AGENDA_ROW);
+    label_middle(cr, "No events", rect, 13, Normal, Center);
   }
   let clip = (
     PANEL_X,
@@ -4908,17 +4863,9 @@ fn paint_week_item(
   let Some(entry) = item.entry.map(|index| &model.calendar.entries[index]) else {
     color(cr, TEXT, 0.1);
     cr.fill()?;
-    let text = format!("+{}", item.hidden);
-    let height = text_layout(cr, &text, 10, Semibold).pixel_size().1;
     color(cr, DIM, 1.0);
-    label(
-      cr,
-      &text,
-      (item.x, y + (item.height - height) / 2, item.width),
-      10,
-      Semibold,
-      Center,
-    );
+    let rect = (item.x, y, item.width, item.height);
+    label_middle(cr, &format!("+{}", item.hidden), rect, 10, Semibold, Center);
     return Ok(());
   };
   let active = hovered.is_some_and(|(hover, day)| std::ptr::eq(hover, entry) && day == item.day);
@@ -5009,8 +4956,24 @@ fn paint_week_item(
 
 /// Paints an hour such as `7 AM` with a smaller suffix, right-aligned in the gutter and centered on `line`.
 fn paint_hour_label(cr: &Context, hour: i32, line: i32, alpha: f64) {
-  let number = text_layout(cr, &((hour + 11) % 12 + 1).to_string(), 11, Medium);
-  let suffix = text_layout(cr, if hour < 12 { "AM" } else { "PM" }, 9, Medium);
+  let number = label_layout(
+    cr,
+    &((hour + 11) % 12 + 1).to_string(),
+    0,
+    11,
+    Medium,
+    Left,
+    1,
+  );
+  let suffix = label_layout(
+    cr,
+    if hour < 12 { "AM" } else { "PM" },
+    0,
+    9,
+    Medium,
+    Left,
+    1,
+  );
   let (number_width, number_height) = number.pixel_size();
   let suffix_width = suffix.pixel_size().0;
   let number_y = f64::from(line) - f64::from(number_height) / 2.0;
@@ -5058,12 +5021,11 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
       color(cr, TEXT, 1.0);
       Normal
     };
-    let text = date.day_of_month().to_string();
-    let height = text_layout(cr, &text, 12, weight).pixel_size().1;
-    label(
+    let rect = (x, WEEK_DATE_Y, WEEK_COLUMN, WEEK_DATE);
+    label_middle(
       cr,
-      &text,
-      (x, WEEK_DATE_Y + (WEEK_DATE - height) / 2, WEEK_COLUMN),
+      &date.day_of_month().to_string(),
+      rect,
       12,
       weight,
       Center,
@@ -5179,8 +5141,12 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
     return Ok(());
   };
   let time = entry.time(day);
-  let (time_width, time_height) = text_layout(cr, &time, 11, Normal).pixel_size();
-  let (title_width, title_height) = text_layout(cr, &entry.title, 12, Semibold).pixel_size();
+  let time_width = label_layout(cr, &time, 0, 11, Normal, Left, 1)
+    .pixel_size()
+    .0;
+  let title_width = label_layout(cr, &entry.title, 0, 12, Semibold, Left, 1)
+    .pixel_size()
+    .0;
   let height = 28;
   let title_x = 28 + time_width + 10;
   let width = (title_x + title_width + 14).min(columns - 16);
@@ -5204,27 +5170,17 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
   color(cr, entry.color, 1.0);
   cr.fill()?;
   color(cr, DIM, 1.0);
-  label(
+  label_middle(
     cr,
     &time,
-    (x + 28, y + (height - time_height) / 2, time_width + 2),
+    (x + 28, y, time_width + 2, height),
     11,
     Normal,
     Left,
   );
   color(cr, TEXT, 1.0);
-  label(
-    cr,
-    &entry.title,
-    (
-      x + title_x,
-      y + (height - title_height) / 2,
-      width - title_x - 14,
-    ),
-    12,
-    Semibold,
-    Left,
-  );
+  let rect = (x + title_x, y, width - title_x - 14, height);
+  label_middle(cr, &entry.title, rect, 12, Semibold, Left);
   Ok(())
 }
 
