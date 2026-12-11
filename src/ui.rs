@@ -3295,23 +3295,22 @@ fn paint_search_field(cr: &Context, model: &Model, left: i32, width: i32) -> cai
 fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   let left = MUSIC_LEFT;
   let width = PLAYER_X - left - 8;
+  let tab = |x: i32, width: i32, active: bool| {
+    let hovered = model.hovering(x, TAB_Y, width, MUSIC_TAB_HEIGHT);
+    if active || hovered {
+      let alpha = if hovered { 0.25 } else { 0.16 };
+      let rect = (x + 1, TAB_Y, width - 3, MUSIC_TAB_HEIGHT);
+      fill_round(cr, rect, 7.0, model.music_accent(), alpha)?;
+    }
+    color(cr, if active { model.music_accent() } else { TEXT }, 1.0);
+    Ok::<_, cairo::Error>(())
+  };
   for (index, name) in ["Playlists", "Queue", "Lyrics", "Search"]
     .into_iter()
     .enumerate()
   {
     let x = TAB_START + index as i32 * MUSIC_TAB_WIDTH;
-    let selected = model.music_tab == MUSIC_TABS[index];
-    let hovered = model.hovering(x, TAB_Y, MUSIC_TAB_WIDTH, MUSIC_TAB_HEIGHT);
-    if selected || hovered {
-      fill_round(
-        cr,
-        (x + 1, TAB_Y, MUSIC_TAB_WIDTH - 3, MUSIC_TAB_HEIGHT),
-        7.0,
-        model.music_accent(),
-        if hovered { 0.25 } else { 0.16 },
-      )?;
-    }
-    color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
+    tab(x, MUSIC_TAB_WIDTH, model.music_tab == MUSIC_TABS[index])?;
     label(
       cr,
       name,
@@ -3321,25 +3320,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       Center,
     );
   }
-  let hovered = model.hovering(IDENTIFY_X, TAB_Y, IDENTIFY_WIDTH, MUSIC_TAB_HEIGHT);
-  if model.identifying || hovered {
-    fill_round(
-      cr,
-      (IDENTIFY_X + 1, TAB_Y, IDENTIFY_WIDTH - 3, MUSIC_TAB_HEIGHT),
-      7.0,
-      model.music_accent(),
-      if hovered { 0.25 } else { 0.16 },
-    )?;
-  }
-  color(
-    cr,
-    if model.identifying {
-      model.music_accent()
-    } else {
-      TEXT
-    },
-    1.0,
-  );
+  tab(IDENTIFY_X, IDENTIFY_WIDTH, model.identifying)?;
   identify_symbol(
     cr,
     IDENTIFY_X + 1 + MUSIC_TAB_HEIGHT / 2,
@@ -4373,22 +4354,8 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     for (section, name, x, width) in model.history_tabs() {
       let selected = model.history_tab == section;
       let hovered = model.hovering(x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
-      if selected || hovered {
-        round(
-          cr,
-          x + 3,
-          HISTORY_TAB_Y + 3,
-          width - 6,
-          HISTORY_TAB_HEIGHT - 6,
-          6.0,
-        );
-        if selected {
-          color(cr, ACCENT, 0.20);
-        } else {
-          color(cr, TEXT, 0.07);
-        }
-        cr.fill()?;
-      }
+      let rect = (x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
+      segment(cr, rect, 3, selected, hovered)?;
       let weight = if selected { Semibold } else { Normal };
       let text_width = label_layout(cr, name, 0, 12, weight, Center, 1)
         .pixel_size()
@@ -4402,7 +4369,6 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         },
         1.0,
       );
-      let rect = (x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
       label_middle(cr, name, rect, 12, weight, Center);
       if model.has_unseen(section) {
         color(cr, ACCENT, 1.0);
@@ -4548,6 +4514,26 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
   Ok(())
 }
 
+/// Paints the pill under a selected or hovered tab of a segmented control, inset by `inset`.
+fn segment(
+  cr: &Context,
+  (x, y, width, height): (i32, i32, i32, i32),
+  inset: i32,
+  selected: bool,
+  hovered: bool,
+) -> cairo::Result<()> {
+  if !selected && !hovered {
+    return Ok(());
+  }
+  let (rgb, alpha) = if selected {
+    (ACCENT, 0.20)
+  } else {
+    (TEXT, 0.07)
+  };
+  let rect = (x + inset, y + 3, width - 2 * inset, height - 6);
+  fill_round(cr, rect, 6.0, rgb, alpha)
+}
+
 fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo::Result<()> {
   if model.hovering(x, CALENDAR_NAV_Y, CALENDAR_NAV_SIZE, CALENDAR_NAV_SIZE) {
     fill_round(
@@ -4632,22 +4618,13 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   for (view, name, x, width) in model.calendar_tabs() {
     let selected = model.calendar_view == view;
     let hovered = model.hovering(x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE);
-    if selected || hovered {
-      round(
-        cr,
-        x + 2,
-        CALENDAR_NAV_Y + 3,
-        width - 4,
-        CALENDAR_NAV_SIZE - 6,
-        6.0,
-      );
-      if selected {
-        color(cr, ACCENT, 0.20);
-      } else {
-        color(cr, TEXT, 0.07);
-      }
-      cr.fill()?;
-    }
+    segment(
+      cr,
+      (x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE),
+      2,
+      selected,
+      hovered,
+    )?;
     color(cr, if selected || hovered { TEXT } else { DIM }, 1.0);
     let weight = if selected { Semibold } else { Normal };
     header_label(cr, name, (x, width), 12, weight, Center);
