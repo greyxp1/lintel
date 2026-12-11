@@ -1678,11 +1678,9 @@ impl Model {
     }
   }
 
-  /// The queue songs in list `rows`, with their indices in the queue.
-  fn queue_songs(&self, rows: std::ops::Range<usize>) -> impl Iterator<Item = (usize, &QueueSong)> {
-    let first = self.track.queue_index + 1;
-    let end = self.track.queue_songs.len();
-    ((first + rows.start).min(end)..(first + rows.end).min(end)).map(|row| {
+  /// The upcoming queue songs in list order, with their indices in the queue.
+  fn queue_songs(&self) -> impl Iterator<Item = (usize, &QueueSong)> {
+    (self.track.queue_index + 1..self.track.queue_songs.len()).map(|row| {
       let index = self
         .queue_drag
         .as_ref()
@@ -1710,7 +1708,9 @@ impl Model {
         .map(|list| list.art.as_str())
         .collect(),
       MusicTab::Queue => self
-        .queue_songs(rows)
+        .queue_songs()
+        .skip(skip)
+        .take(take)
         .map(|(_, song)| song.art.as_str())
         .collect(),
       MusicTab::Search if self.playlist_target.is_some() => self
@@ -2485,15 +2485,19 @@ fn follow_offset(heights: &[i32], row: usize, arrival: f64) -> f64 {
   f64::from(above) - anchor - remaining
 }
 
-/// Paints the open list's rows inside `clip`, in list coordinates scrolled by its offset so rows
-/// sit at their unscrolled positions and hover follows them.
-fn paint_scrolled(
+/// Paints the shown rows of the open list's `items` inside `clip` with each row's index and top,
+/// in list coordinates scrolled by its offset so rows sit at their unscrolled positions and hover
+/// follows them.
+fn paint_scrolled<T>(
   cr: &Context,
   model: &Model,
   (x, y, width, height): (i32, i32, i32, i32),
-  paint: impl FnOnce(std::ops::Range<usize>) -> cairo::Result<()>,
+  items: impl Iterator<Item = T>,
+  mut paint: impl FnMut(usize, i32, T) -> cairo::Result<()>,
 ) -> cairo::Result<()> {
   let offset = model.list_offset();
+  let (pitch, top, _) = model.list_frame();
+  let rows = model.list_rows(offset);
   cr.save()?;
   cr.rectangle(
     f64::from(x),
@@ -2504,7 +2508,8 @@ fn paint_scrolled(
   cr.clip();
   cr.translate(0.0, -offset);
   model.list_hover.set(Some((y, y + height, offset)));
-  let result = paint(model.list_rows(offset));
+  let result = (items.enumerate().skip(rows.start).take(rows.len()))
+    .try_for_each(|(row, item)| paint(row, top + row as i32 * pitch, item));
   model.list_hover.set(None);
   cr.restore()?;
   result
@@ -3418,15 +3423,12 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           Left,
         );
       }
-      paint_scrolled(cr, model, rows_clip, |rows| {
-        for (row, list) in model
-          .playlists
-          .iter()
-          .enumerate()
-          .skip(rows.start)
-          .take(rows.len())
-        {
-          let y = LIST_Y + row as i32 * PLAYLIST_ROW;
+      paint_scrolled(
+        cr,
+        model,
+        rows_clip,
+        model.playlists.iter(),
+        |_, y, list| {
           let selected = model.loading_playlist.as_ref().map_or_else(
             || {
               model
@@ -3457,10 +3459,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             y,
             PLAYLIST_ROW,
             Normal,
-          )?;
-        }
-        Ok(())
-      })?;
+          )
+        },
+      )?;
     }
     MusicTab::Queue => {
       if model.count() == 0 {
@@ -3474,9 +3475,12 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           Left,
         );
       }
-      paint_scrolled(cr, model, rows_clip, |rows| {
-        for (row, (index, song)) in rows.clone().zip(model.queue_songs(rows)) {
-          let y = LIST_Y + row as i32 * QUEUE_ROW;
+      paint_scrolled(
+        cr,
+        model,
+        rows_clip,
+        model.queue_songs(),
+        |_, y, (index, song)| {
           let dragged = model
             .queue_drag
             .as_ref()
@@ -3501,10 +3505,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             y,
             QUEUE_ROW,
             Normal,
-          )?;
-        }
-        Ok(())
-      })?;
+          )
+        },
+      )?;
     }
     MusicTab::Lyrics => unreachable!(),
     MusicTab::Search if let Some(target) = &model.playlist_target => {
@@ -3534,14 +3537,12 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         Normal,
         Left,
       );
-      paint_scrolled(cr, model, rows_clip, |rows| {
-        for (row, list) in model
-          .playlist_targets()
-          .enumerate()
-          .skip(rows.start)
-          .take(rows.len())
-        {
-          let y = RESULTS_Y + row as i32 * RESULTS_ROW;
+      paint_scrolled(
+        cr,
+        model,
+        rows_clip,
+        model.playlist_targets(),
+        |row, y, list| {
           search_highlight(row, y)?;
           picture(
             cr,
@@ -3560,9 +3561,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             Normal,
             Left,
           );
-        }
-        Ok(())
-      })?;
+          Ok(())
+        },
+      )?;
       if model.count() == 0 {
         color(cr, DIM, 1.0);
         label(
@@ -3581,15 +3582,12 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         color(cr, DIM, 1.0);
         label(cr, status, (left, RESULTS_Y, width), 11, Normal, Left);
       }
-      paint_scrolled(cr, model, rows_clip, |rows| {
-        for (row, song) in model
-          .search_results
-          .iter()
-          .enumerate()
-          .skip(rows.start)
-          .take(rows.len())
-        {
-          let y = RESULTS_Y + row as i32 * RESULTS_ROW;
+      paint_scrolled(
+        cr,
+        model,
+        rows_clip,
+        model.search_results.iter(),
+        |row, y, song| {
           search_highlight(row, y)?;
           let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
           picture(cr, cover, left, y + 5, 32, "♪")?;
@@ -3620,9 +3618,13 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           } else {
             0.13
           };
-          color(cr, model.music_accent(), alpha);
-          round(cr, SAVE_X, y + 6, SAVE_WIDTH, 30, 7.0);
-          cr.fill()?;
+          fill_round(
+            cr,
+            (SAVE_X, y + 6, SAVE_WIDTH, 30),
+            7.0,
+            model.music_accent(),
+            alpha,
+          )?;
           color(
             cr,
             if model.adding_song {
@@ -3640,9 +3642,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             Semibold,
             Center,
           );
-        }
-        Ok(())
-      })?;
+          Ok(())
+        },
+      )?;
     }
   }
   if fade {
@@ -4349,55 +4351,46 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       PANEL_WIDTH,
       VISIBLE_ROWS as i32 * ROW_HEIGHT,
     );
-    return paint_scrolled(cr, model, clip, |rows| {
-      for (row, stream) in model
-        .app_streams()
-        .enumerate()
-        .skip(rows.start)
-        .take(rows.len())
-      {
-        let y = app_top + row as i32 * ROW_HEIGHT;
-        let icon = model.icons.get(&stream.icon).and_then(Option::as_ref);
-        let initial = stream
-          .name
-          .chars()
-          .next()
-          .unwrap_or('?')
-          .to_uppercase()
-          .to_string();
-        picture(cr, icon, left, y + 8, 23, &initial)?;
-        color(cr, TEXT, 1.0);
-        label(
-          cr,
-          &stream.name,
-          (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
-          13,
-          Normal,
-          Left,
-        );
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          if stream.id.recording {
-            "Microphone"
-          } else {
-            "Playback"
-          },
-          (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
-          10,
-          Normal,
-          Left,
-        );
-        draw_volume(
-          cr,
-          y + 15,
-          Slider::Stream(stream.id),
-          model
-            .volume(Slider::Stream(stream.id), Some(stream.volume))
-            .as_ref(),
-        )?;
-      }
-      Ok(())
+    return paint_scrolled(cr, model, clip, model.app_streams(), |_, y, stream| {
+      let icon = model.icons.get(&stream.icon).and_then(Option::as_ref);
+      let initial = stream
+        .name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+      picture(cr, icon, left, y + 8, 23, &initial)?;
+      color(cr, TEXT, 1.0);
+      label(
+        cr,
+        &stream.name,
+        (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
+        13,
+        Normal,
+        Left,
+      );
+      color(cr, DIM, 1.0);
+      label(
+        cr,
+        if stream.id.recording {
+          "Microphone"
+        } else {
+          "Playback"
+        },
+        (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
+        10,
+        Normal,
+        Left,
+      );
+      draw_volume(
+        cr,
+        y + 15,
+        Slider::Stream(stream.id),
+        model
+          .volume(Slider::Stream(stream.id), Some(stream.volume))
+          .as_ref(),
+      )
     });
   }
   if model.panel == Panel::Time {
@@ -4501,73 +4494,64 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       PANEL_WIDTH,
       VISIBLE_ROWS as i32 * ROW_HEIGHT,
     );
-    paint_scrolled(cr, model, clip, |rows| {
-      for (row, index) in model
-        .history_rows()
-        .enumerate()
-        .skip(rows.start)
-        .take(rows.len())
-      {
-        let y = HISTORY_TOP + row as i32 * ROW_HEIGHT;
-        let notice = &model.notices[index];
-        let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
-        let dismiss_y = y + 3;
-        let close_hovered =
-          model.hovering(dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE);
-        if model.hovering(left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
-          fill_round(
-            cr,
-            (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
-            6.0,
-            ACCENT,
-            0.12,
-          )?;
-        }
-        if !notice.seen {
-          color(cr, ACCENT, 1.0);
-          cr.arc(
-            f64::from(left + 2),
-            f64::from(y + 8),
-            2.5,
-            0.0,
-            std::f64::consts::TAU,
-          );
-          cr.fill()?;
-        }
-        let text_x = if let Some(icon) = &notice.image {
-          picture(cr, Some(icon), left + 12, y + 2, 27, "")?;
-          left + 47
-        } else {
-          left + 12
-        };
-        let text_width = if notice.mirrored {
-          dismiss_x + POPUP_CLOSE_SIZE - text_x
-        } else {
-          dismiss_x - text_x - 4
-        };
-        color(cr, if notice.seen { DIM } else { TEXT }, 1.0);
-        label(
+    paint_scrolled(cr, model, clip, model.history_rows(), |_, y, index| {
+      let notice = &model.notices[index];
+      let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
+      let dismiss_y = y + 3;
+      let close_hovered = model.hovering(dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE);
+      if model.hovering(left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
+        fill_round(
           cr,
-          &notice.summary,
-          (text_x, y, text_width),
-          13,
-          Semibold,
-          Left,
-        );
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          &notice.body,
-          (text_x, y + 16, text_width),
-          11,
-          Normal,
-          Left,
-        );
-        if !notice.mirrored {
-          dismissal(cr, dismiss_x, dismiss_y, close_hovered)?;
-        }
+          (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
+          6.0,
+          ACCENT,
+          0.12,
+        )?;
       }
-      Ok(())
+      if !notice.seen {
+        color(cr, ACCENT, 1.0);
+        cr.arc(
+          f64::from(left + 2),
+          f64::from(y + 8),
+          2.5,
+          0.0,
+          std::f64::consts::TAU,
+        );
+        cr.fill()?;
+      }
+      let text_x = if let Some(icon) = &notice.image {
+        picture(cr, Some(icon), left + 12, y + 2, 27, "")?;
+        left + 47
+      } else {
+        left + 12
+      };
+      let text_width = if notice.mirrored {
+        dismiss_x + POPUP_CLOSE_SIZE - text_x
+      } else {
+        dismiss_x - text_x - 4
+      };
+      color(cr, if notice.seen { DIM } else { TEXT }, 1.0);
+      label(
+        cr,
+        &notice.summary,
+        (text_x, y, text_width),
+        13,
+        Semibold,
+        Left,
+      );
+      color(cr, DIM, 1.0);
+      label(
+        cr,
+        &notice.body,
+        (text_x, y + 16, text_width),
+        11,
+        Normal,
+        Left,
+      );
+      if notice.mirrored {
+        return Ok(());
+      }
+      dismissal(cr, dismiss_x, dismiss_y, close_hovered)
     })?;
   } else {
     label(
@@ -4584,35 +4568,26 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       PANEL_WIDTH,
       VISIBLE_ROWS as i32 * ROW_HEIGHT,
     );
-    paint_scrolled(cr, model, clip, |rows| {
-      for (row, item) in model
-        .trays
-        .iter()
-        .enumerate()
-        .skip(rows.start)
-        .take(rows.len())
-      {
-        let y = TRAY_TOP + row as i32 * ROW_HEIGHT;
-        if model.hovering(left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
-          fill_round(
-            cr,
-            (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
-            6.0,
-            ACCENT,
-            0.12,
-          )?;
-        }
-        picture(cr, item.image.as_ref(), left, y + 4, 26, "•")?;
-        color(cr, TEXT, 1.0);
-        label(
+    paint_scrolled(cr, model, clip, model.trays.iter(), |_, y, item| {
+      if model.hovering(left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
+        fill_round(
           cr,
-          &item.title,
-          (left + 36, y + 9, PANEL_WIDTH - 60),
-          13,
-          Normal,
-          Left,
-        );
+          (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
+          6.0,
+          ACCENT,
+          0.12,
+        )?;
       }
+      picture(cr, item.image.as_ref(), left, y + 4, 26, "•")?;
+      color(cr, TEXT, 1.0);
+      label(
+        cr,
+        &item.title,
+        (left + 36, y + 9, PANEL_WIDTH - 60),
+        13,
+        Normal,
+        Left,
+      );
       Ok(())
     })?;
   }
@@ -4888,14 +4863,12 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
     PANEL_WIDTH,
     AGENDA_ROWS as i32 * AGENDA_ROW,
   );
-  paint_scrolled(cr, model, clip, |rows| {
-    for (row, entry) in model
-      .day_events(selected)
-      .enumerate()
-      .skip(rows.start)
-      .take(rows.len())
-    {
-      let y = AGENDA_Y + row as i32 * AGENDA_ROW;
+  paint_scrolled(
+    cr,
+    model,
+    clip,
+    model.day_events(selected),
+    |_, y, entry| {
       fill_round(cr, (left, y + 6, 3, AGENDA_ROW - 12), 1.5, entry.color, 1.0)?;
       color(cr, TEXT, 1.0);
       label(
@@ -4915,9 +4888,9 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
         Normal,
         Left,
       );
-    }
-    Ok(())
-  })
+      Ok(())
+    },
+  )
 }
 
 /// Paints an event card with its title wrapped over the lines that fit, fading the last line out
