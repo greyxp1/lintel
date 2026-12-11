@@ -12,5 +12,9 @@
       inherit lintel;
       default = lintel;
     };
+    devShells.${system}.default = pkgs.mkShell {
+      inputsFrom = [lintel];
+      packages = [pkgs.clippy pkgs.rustfmt];
+    };
   };
 }

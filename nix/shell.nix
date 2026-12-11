@@ -34,6 +34,8 @@ in
     cargoLock.lockFile = ../Cargo.lock;
     nativeBuildInputs = [makeWrapper pkg-config];
     buildInputs = [cairo glib librsvg pango libxkbcommon];
+    # cargoBuildHook disables the profile's strip and stdenv only strips debug info by default
+    stripAllList = ["bin"];
     postFixup = ''
       wrapProgram "$out/bin/lintel" --prefix PATH : "${lib.makeBinPath [curl gh gpu-screen-recorder library player pipewire pulseaudio wireplumber wl-clipboard wtype xdg-utils]}"
       ln -s lintel "$out/bin/lintel-pinentry"
