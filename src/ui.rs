@@ -2946,16 +2946,14 @@ fn paint_timeline(cr: &Context, model: &Model) -> cairo::Result<()> {
     Normal,
     Right,
   );
-  color(cr, 0x45475a, 1.0);
-  round(cr, x, y, width, 4, 2.0);
-  cr.fill()?;
+  fill_round(cr, (x, y, width, 4), 2.0, 0x45475a, 1.0)?;
   if duration > 0.0 {
     let filled = (f64::from(width) * (position / duration).clamp(0.0, 1.0)).round() as i32;
     if filled > 0 {
       let hovered = model.hovering(x, y - 4, width, 12);
-      color(cr, model.music_accent(), if hovered { 1.0 } else { 0.85 });
-      round(cr, x, y, filled, 4, 2.0_f64.min(f64::from(filled) / 2.0));
-      cr.fill()?;
+      let radius = 2.0_f64.min(f64::from(filled) / 2.0);
+      let alpha = if hovered { 1.0 } else { 0.85 };
+      fill_round(cr, (x, y, filled, 4), radius, model.music_accent(), alpha)?;
     }
   }
   Ok(())
@@ -5166,13 +5164,12 @@ fn paint_popup(
   for (index, (_, action)) in notice.popup_actions().enumerate() {
     let (x, y, w, h) = popup_action_rect(index);
     let action_hovered = hovered_action == Some(index);
-    if action_hovered {
-      color(cr, 0x585b70, 0.95);
+    let (rgb, alpha) = if action_hovered {
+      (0x585b70, 0.95)
     } else {
-      color(cr, 0x45475a, 0.78);
-    }
-    round(cr, x, y, w, h, 6.0);
-    cr.fill()?;
+      (0x45475a, 0.78)
+    };
+    fill_round(cr, (x, y, w, h), 6.0, rgb, alpha)?;
     color(cr, if action_hovered { 0xf5f3ff } else { TEXT }, 1.0);
     label(cr, action, (x + 6, y + 4, w - 12), 12, Semibold, Center);
   }
@@ -5481,21 +5478,12 @@ fn paint_bar(cr: &Context, model: &Model) -> cairo::Result<()> {
     color(cr, TEXT, 1.0);
     paint_speaker(cr, f64::from(left + 7), f64::from(y + 14))?;
     label(cr, &text, (x + width + 6, y + 5, 46), 13, Semibold, Right);
-    color(cr, 0x45475a, 1.0);
-    round(cr, x, y + 12, width, 5, 2.5);
-    cr.fill()?;
+    fill_round(cr, (x, y + 12, width, 5), 2.5, 0x45475a, 1.0)?;
     let filled = width * i32::from(volume.percent.min(100)) / 100;
     if filled > 0 {
-      color(cr, if volume.muted { 0x7f849c } else { ACCENT }, 1.0);
-      round(
-        cr,
-        x,
-        y + 12,
-        filled,
-        5,
-        2.5_f64.min(f64::from(filled) / 2.0),
-      );
-      cr.fill()?;
+      let radius = 2.5_f64.min(f64::from(filled) / 2.0);
+      let ink = if volume.muted { 0x7f849c } else { ACCENT };
+      fill_round(cr, (x, y + 12, filled, 5), radius, ink, 1.0)?;
     }
   }
   Ok(())
