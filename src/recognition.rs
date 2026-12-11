@@ -35,8 +35,9 @@ pub fn identify(display: &Rc<Display>, services: &Rc<Services>) {
     return;
   }
   display.refresh();
-  let (display, services) = (display.clone(), services.clone());
+  let services = services.clone();
   crate::background(
+    display,
     || {
       let found = listen()?;
       let art = found
@@ -44,7 +45,7 @@ pub fn identify(display: &Rc<Display>, services: &Rc<Services>) {
         .and_then(|found| media::artwork(found.art.as_deref()?, 96));
       Ok((found, art))
     },
-    move |result: Result<_, String>| {
+    move |display, result: Result<_, String>| {
       let mut state = display.model.borrow_mut();
       state.identifying = false;
       let open = state.wide_music();

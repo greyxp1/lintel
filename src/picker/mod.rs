@@ -698,8 +698,7 @@ impl Controller {
         picker.back();
         drop(model);
         (self.refresh)();
-        let controller = self.clone();
-        background(clipboard::wipe, move |result| {
+        background(self, clipboard::wipe, move |controller, result| {
           if let Err(error) = result {
             controller.notify("Could not wipe clipboard history", error);
             controller.load_clips();
@@ -743,10 +742,10 @@ impl Controller {
         picker.close();
         drop(model);
         (self.refresh)();
-        let controller = self.clone();
         background(
+          self,
           move || clipboard::select(id),
-          move |result| {
+          move |controller, result| {
             if let Err(error) = result {
               controller.notify("Could not copy clipboard entry", error);
             }
@@ -790,10 +789,10 @@ impl Controller {
     picker.unmapped = Some(unmapped);
     drop(model);
     (self.refresh)();
-    let controller = self.clone();
     background(
+      self,
       move || vault::perform(action, &id, &wait),
-      move |result| {
+      move |controller, result| {
         if let Err(error) = result {
           controller.notify("Password picker", error);
         }
@@ -804,10 +803,10 @@ impl Controller {
   /// Reads text from the clipboard into the query of the picker session that asked for it.
   fn paste(self: &Rc<Self>) {
     let session = self.model.borrow().picker.session;
-    let controller = self.clone();
     background(
+      self,
       || crate::process::run("wl-paste", &["--no-newline", "--type", "text"], None),
-      move |result| {
+      move |controller, result| {
         let Ok(text) = result else {
           return;
         };
@@ -845,10 +844,10 @@ impl Controller {
     drop(model);
     (self.refresh)();
     self.previews();
-    let controller = self.clone();
     background(
+      self,
       move || clipboard::delete(id),
-      move |result| {
+      move |controller, result| {
         if let Err(error) = result {
           controller.notify("Could not delete clipboard entry", error);
           controller.load_clips();
@@ -867,10 +866,10 @@ impl Controller {
       self.saving_launches.set(false);
       return;
     };
-    let controller = self.clone();
     background(
+      self,
       move || launches.save(),
-      move |result| {
+      move |controller, result| {
         if let Err(error) = result {
           eprintln!("Save app launches: {error}");
         }
@@ -896,10 +895,10 @@ impl Controller {
     }
     let known: HashSet<String> = picker.icons.keys().cloned().collect();
     drop(model);
-    let controller = self.clone();
     background(
+      self,
       move || apps::load(size, &known),
-      move |(apps, icons)| {
+      move |controller, (apps, icons)| {
         let mut model = controller.model.borrow_mut();
         let picker = &mut model.picker;
         picker.apps_loading = false;
@@ -935,8 +934,7 @@ impl Controller {
       picker.clipboard_gen += 1;
       picker.clipboard_gen
     };
-    let controller = self.clone();
-    background(clipboard::list, move |result| {
+    background(self, clipboard::list, move |controller, result| {
       let mut model = controller.model.borrow_mut();
       let picker = &mut model.picker;
       if picker.clipboard_gen != generation {
@@ -967,8 +965,7 @@ impl Controller {
 
   fn load_logins(self: &Rc<Self>) {
     let session = self.model.borrow().picker.session;
-    let controller = self.clone();
-    background(vault::unlocked, move |unlocked| {
+    background(self, vault::unlocked, move |controller, unlocked| {
       if unlocked {
         controller.list_logins(session);
         return;
@@ -989,10 +986,10 @@ impl Controller {
           });
         }
       });
-      let controller = controller.clone();
       background(
+        &controller,
         move || vault::unlock(&prompts),
-        move |result| match result {
+        move |controller, result| match result {
           Ok(()) => controller.list_logins(session),
           Err(error) => {
             controller.update(session, |picker| {
@@ -1011,16 +1008,16 @@ impl Controller {
     // Whether the synced list was applied, so the cached one cannot override it.
     let synced = Rc::new(Cell::new(false));
     for sync in [false, true] {
-      let controller = self.clone();
       let synced = synced.clone();
       background(
+        self,
         move || {
           if sync {
             vault::sync();
           }
           vault::list()
         },
-        move |result| {
+        move |controller, result| {
           if synced.get() {
             return;
           }
@@ -1089,10 +1086,10 @@ impl Controller {
       self.decode(vec![key], true);
     }
     if let Some(id) = text {
-      let controller = self.clone();
       background(
+        self,
         move || clipboard::text(id),
-        move |text| {
+        move |controller, text| {
           {
             let picker = &mut controller.model.borrow_mut().picker;
             picker.texts_pending.remove(&id);
@@ -1106,15 +1103,15 @@ impl Controller {
 
   /// Decodes images in the background, where `focus` marks the single large preview.
   fn decode(self: &Rc<Self>, keys: Vec<ImageKey>, focus: bool) {
-    let controller = self.clone();
     background(
+      self,
       move || {
         keys
           .into_iter()
           .map(|key| (key, clipboard::preview(key)))
           .collect::<Vec<_>>()
       },
-      move |images| {
+      move |controller, images| {
         let mut model = controller.model.borrow_mut();
         let picker = &mut model.picker;
         for (key, art) in images {

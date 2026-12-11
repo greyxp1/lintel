@@ -184,6 +184,8 @@ fn run() -> Result<()> {
     wants_write: Cell::new(false),
     search_timer: RefCell::new(None),
     model: model.clone(),
+    socket: Path::new(&runtime).join("yt-music-player/ytmd.sock"),
+    pinned,
   });
 
   let target = display.clone();
@@ -195,40 +197,35 @@ fn run() -> Result<()> {
     mail::watch(services.clone(), email, mail_password_file);
   }
 
-  let socket = Path::new(&runtime).join("yt-music-player/ytmd.sock");
   let (router, route_updates, route_worker) = audio::route_worker();
   let route_display = display.clone();
   MainContext::default().spawn_local(async move {
     while let Ok(update) = route_updates.recv().await {
-      let mut model = route_display.model.borrow_mut();
-      if model.mic_revision != update.revision {
-        continue;
+      if route_display.model.borrow().mic_revision == update.revision {
+        route_display.update(|model| {
+          model.mic_route = update.enabled;
+          model.mic_pending = false;
+          model.mic_error = update.error;
+        });
       }
-      model.mic_route = update.enabled;
-      model.mic_pending = false;
-      model.mic_error = update.error;
-      drop(model);
-      route_display.refresh();
     }
   });
 
   let watch_player = {
-    let socket = socket.clone();
     let display = display.clone();
     let router = router.clone();
     let watching = Cell::new(false);
     move || {
       if !watching.replace(true) {
         MainContext::default().spawn_local(watch_tracks(
-          media::subscribe_tracks(socket.clone()),
+          media::subscribe_tracks(display.socket.clone()),
           display.clone(),
           router.clone(),
-          socket.clone(),
         ));
       }
     }
   };
-  if socket.exists() {
+  if display.socket.exists() {
     watch_player();
   }
 
@@ -248,29 +245,28 @@ fn run() -> Result<()> {
   let stop_recording = recorder.clone();
   services.bind_shell(
     move || {
-      let mut state = bar_display.model.borrow_mut();
-      if state.bar_grabbed || state.panel != Panel::None {
-        state.dismiss_bar();
-      } else {
-        state.bar_visible = true;
-        state.bar_grabbed = true;
-      }
-      state.pointer_generation = state.pointer_generation.wrapping_add(1);
-      drop(state);
-      bar_display.refresh();
+      bar_display.update(|state| {
+        if state.bar_grabbed || state.panel != Panel::None {
+          state.dismiss_bar();
+        } else {
+          state.bar_visible = true;
+          state.bar_grabbed = true;
+        }
+        state.pointer_generation = state.pointer_generation.wrapping_add(1);
+      });
     },
     move || {
-      let mut state = audio_display.model.borrow_mut();
-      let open = state.panel != Panel::Audio;
-      if open {
-        state.select(Panel::Audio);
-        state.bar_visible = true;
-      } else {
-        state.dismiss_bar();
-      }
-      state.pointer_generation = state.pointer_generation.wrapping_add(1);
-      drop(state);
-      audio_display.refresh();
+      let open = audio_display.update(|state| {
+        let open = state.panel != Panel::Audio;
+        if open {
+          state.select(Panel::Audio);
+          state.bar_visible = true;
+        } else {
+          state.dismiss_bar();
+        }
+        state.pointer_generation = state.pointer_generation.wrapping_add(1);
+        open
+      });
       if open {
         watch_audio(&audio_display);
       }
@@ -309,11 +305,11 @@ fn run() -> Result<()> {
             state.pending_seek = Some(target.clone());
             state.playlist_error = None;
             drop(state);
-            let display = display.clone();
             display.refresh();
             background(
+              display,
               move || media::seek(seconds),
-              move |succeeded| {
+              move |display, succeeded| {
                 let mut state = display.model.borrow_mut();
                 if state.pending_seek.as_ref() != Some(&target) {
                   return;
@@ -381,12 +377,10 @@ fn run() -> Result<()> {
             state.adding_song = true;
             state.add_feedback = Some(format!("Adding to {}…", playlist.name));
             drop(state);
-            let display = display.clone();
-            let socket = socket.clone();
             let id = playlist.id.clone();
-            media_request(
+            display.request(
               move || media::add_song(&id, &song.id),
-              move |result| {
+              move |display, result| {
                 let mut state = display.model.borrow_mut();
                 state.adding_song = false;
                 if !state.signed_in {
@@ -403,7 +397,7 @@ fn run() -> Result<()> {
                 });
                 drop(state);
                 if sync {
-                  refresh_active(&display, &socket);
+                  refresh_active(&display);
                 }
                 fetch_small_covers(&display);
                 display.refresh();
@@ -420,37 +414,33 @@ fn run() -> Result<()> {
             state.playlist_busy = true;
             state.playlist_error = None;
             drop(state);
-            let socket = socket.clone();
-            let display = display.clone();
-            media_request(
+            let socket = display.socket.clone();
+            display.request(
               move || media::play_result(&socket, song),
-              move |result| {
-                let mut state = display.model.borrow_mut();
-                state.playlist_busy = false;
-                match result {
-                  Ok(()) => {
-                    state.set_playlist(None);
-                    state.invalidate_playlist_sync();
+              |display, result| {
+                display.update(|state| {
+                  state.playlist_busy = false;
+                  match result {
+                    Ok(()) => {
+                      state.set_playlist(None);
+                      state.invalidate_playlist_sync();
+                    }
+                    Err(error) => state.playlist_error = Some(error),
                   }
-                  Err(error) => state.playlist_error = Some(error),
-                }
-                drop(state);
-                display.refresh();
+                });
               },
             );
           }
           Action::Reorder { expected, from, to } => {
-            let socket = socket.clone();
-            let display = display.clone();
-            media_request(
+            let socket = display.socket.clone();
+            display.request(
               move || media::move_queue(&socket, expected.as_ref().clone(), from, to),
-              move |result| {
+              |display, result| {
                 if let Err(error) = result {
-                  let mut state = display.model.borrow_mut();
-                  state.cancel_queue_drag();
-                  state.playlist_error = Some(error);
-                  drop(state);
-                  display.refresh();
+                  display.update(|state| {
+                    state.cancel_queue_drag();
+                    state.playlist_error = Some(error);
+                  });
                 }
               },
             );
@@ -480,11 +470,10 @@ fn run() -> Result<()> {
                       return ControlFlow::Continue;
                     }
                     helper.take();
-                    let mut state = display.model.borrow_mut();
-                    state.monitoring = false;
-                    state.audio_error = Some("Mic monitoring stopped".into());
-                    drop(state);
-                    display.refresh();
+                    display.update(|state| {
+                      state.monitoring = false;
+                      state.audio_error = Some("Mic monitoring stopped".into());
+                    });
                     ControlFlow::Break
                   });
                 }
@@ -499,27 +488,25 @@ fn run() -> Result<()> {
           }
           Action::ToggleMic => {
             watch_player();
-            let mut state = display.model.borrow_mut();
-            state.mic_route = !state.mic_route;
-            state.mic_pending = state.mic_route;
-            state.mic_revision = state.mic_revision.wrapping_add(1);
-            state.mic_error = None;
-            let _ = actions_router.send(Route::Update {
-              enabled: state.mic_route,
-              revision: state.mic_revision,
+            display.update(|state| {
+              state.mic_route = !state.mic_route;
+              state.mic_pending = state.mic_route;
+              state.mic_revision = state.mic_revision.wrapping_add(1);
+              state.mic_error = None;
+              let _ = actions_router.send(Route::Update {
+                enabled: state.mic_route,
+                revision: state.mic_revision,
+              });
             });
-            drop(state);
-            display.refresh();
           }
           Action::OpenMusic | Action::SignIn => {
             let sign_in = matches!(action, Action::SignIn);
-            if !sign_in && (socket.exists() || media::has_saved_player()) {
+            if !sign_in && (display.socket.exists() || media::has_saved_player()) {
               watch_player();
             }
             let use_cache = !sign_in && !display.model.borrow().library_checked;
             if use_cache && let Some(playlists) = media::cached_library() {
-              display.model.borrow_mut().set_library(&pinned, playlists);
-              display.refresh();
+              display.update(|state| state.set_library(&display.pinned, playlists));
             }
             watch_music_clock(display);
             let load_gains = {
@@ -567,9 +554,7 @@ fn run() -> Result<()> {
               });
               send
             });
-            let display = display.clone();
-            let pinned = pinned.clone();
-            media_request(
+            display.request(
               move || {
                 if let Some(progress) = progress {
                   media::sign_in(|| {
@@ -579,7 +564,7 @@ fn run() -> Result<()> {
                   media::playlists()
                 }
               },
-              move |result| {
+              move |display, result| {
                 let mut state = display.model.borrow_mut();
                 if state.library_revision != revision {
                   return;
@@ -589,8 +574,8 @@ fn run() -> Result<()> {
                 state.library_checked |= result.is_ok();
                 match result {
                   Ok(media::Library::Connected(lists)) => {
-                    state.set_library(&pinned, lists);
-                    state.library_loaded = Some(std::time::Instant::now());
+                    state.set_library(&display.pinned, lists);
+                    state.library_loaded = Some(Instant::now());
                   }
                   Ok(status) => {
                     state.signed_in = false;
@@ -616,36 +601,33 @@ fn run() -> Result<()> {
             state.library_revision = state.library_revision.wrapping_add(1);
             state.library_refreshing = false;
             drop(state);
-            let display = display.clone();
-            let pinned = pinned.clone();
-            let player_running = socket.exists();
-            media_request(media::logout, move |result| {
-              let mut state = display.model.borrow_mut();
-              state.playlist_busy = false;
-              state.playlist_error = result.err();
-              if state.playlist_error.is_none() {
-                state.signed_in = false;
-                state.reconnect = false;
-                state.library_loaded = None;
-                state.set_playlist(None);
-                state.playlist_bookmarks.clear();
-                state.playlists = pinned;
-                state.small_covers.clear();
-                state.large_cover = None;
-                state.starting_song = None;
-                state.search_query.clear();
-                state.search_cursor = 0;
-                state.search_edited();
-                state.lyrics_id.clear();
-                state.set_lyrics(Default::default());
-                state.lyrics_status = None;
-                state.invalidate_playlist_sync();
-                if player_running {
-                  media::control("pause", false);
+            let player_running = display.socket.exists();
+            display.request(media::logout, move |display, result| {
+              display.update(|state| {
+                state.playlist_busy = false;
+                state.playlist_error = result.err();
+                if state.playlist_error.is_none() {
+                  state.signed_in = false;
+                  state.reconnect = false;
+                  state.library_loaded = None;
+                  state.set_playlist(None);
+                  state.playlist_bookmarks.clear();
+                  state.playlists = display.pinned.clone();
+                  state.small_covers.clear();
+                  state.large_cover = None;
+                  state.starting_song = None;
+                  state.search_query.clear();
+                  state.search_cursor = 0;
+                  state.search_edited();
+                  state.lyrics_id.clear();
+                  state.set_lyrics(Default::default());
+                  state.lyrics_status = None;
+                  state.invalidate_playlist_sync();
+                  if player_running {
+                    media::control("pause", false);
+                  }
                 }
-              }
-              drop(state);
-              display.refresh();
+              });
             });
           }
           Action::Play(playlist) => {
@@ -668,15 +650,12 @@ fn run() -> Result<()> {
             drop(state);
             display.refresh();
 
-            let socket = socket.clone();
-            let display = display.clone();
-            media_request(
+            display.request(
               move || media::prepare_playlist(playlist, bookmark),
-              move |prepared| {
-                let finish = {
-                  let display = display.clone();
-                  let socket = socket.clone();
-                  move |result: std::result::Result<media::Playlist, String>| {
+              move |display, prepared| {
+                let finish =
+                  move |display: Rc<Display>,
+                        result: std::result::Result<media::Playlist, String>| {
                     let mut state = display.model.borrow_mut();
                     state.playlist_busy = false;
                     state.loading_playlist = None;
@@ -713,23 +692,20 @@ fn run() -> Result<()> {
                     fetch_small_covers(&display);
                     display.refresh();
                     if let Some(delay) = delay {
-                      watch_playlist(display, socket, epoch, delay);
+                      watch_playlist(display, epoch, delay);
                     }
-                  }
-                };
+                  };
                 let prepared = match prepared {
                   Ok(prepared) => prepared,
-                  Err(error) => {
-                    finish(Err(error));
-                    return;
-                  }
+                  Err(error) => return finish(display, Err(error)),
                 };
                 display.model.borrow_mut().starting_song = prepared
                   .first_song()
                   .map(|(song, position)| (song.clone(), position));
                 display.refresh();
                 fetch_art(&display);
-                media_request(move || prepared.play(&socket), finish);
+                let socket = display.socket.clone();
+                display.request(move || prepared.play(&socket), finish);
               },
             );
           }
@@ -752,26 +728,22 @@ fn run() -> Result<()> {
             state.playlist_error = None;
             drop(state);
             display.refresh();
-            let socket = socket.clone();
-            let player = socket.clone();
-            let display = display.clone();
-            media_request(
-              move || media::remove_song(&player, previous, queue, &song),
-              move |result| {
+            let socket = display.socket.clone();
+            display.request(
+              move || media::remove_song(&socket, previous, queue, &song),
+              move |display, result| {
                 let mut state = display.model.borrow_mut();
                 if state.playlist_epoch != epoch {
                   return;
                 }
                 state.playlist_busy = false;
                 match result {
-                  Ok(playlist) => {
-                    state.set_playlist(Some(playlist));
-                  }
+                  Ok(playlist) => state.set_playlist(Some(playlist)),
                   Err(error) => state.playlist_error = Some(error),
                 }
                 drop(state);
                 display.refresh();
-                watch_playlist(display, socket, epoch, 15);
+                watch_playlist(display, epoch, 15);
               },
             );
           }
@@ -841,7 +813,6 @@ async fn watch_tracks(
   updates: async_channel::Receiver<media::Track>,
   display: Rc<Display>,
   router: std::sync::mpsc::Sender<Route>,
-  socket: PathBuf,
 ) {
   let mut restore_attempted = false;
   let mut prefetched_song = String::new();
@@ -861,11 +832,10 @@ async fn watch_tracks(
         let queue = next.queue.clone();
         let expected = queue.clone();
         let current = next.id.clone();
-        let display = display.clone();
-        let socket = socket.clone();
         background(
+          &display,
           move || media::restore_playlist(&queue, &current),
-          move |playlist| {
+          move |display, playlist| {
             let Some(playlist) = playlist else { return };
             let mut state = display.model.borrow_mut();
             if state.playlist_epoch == 0 && state.track.has_track() && state.track.queue == expected
@@ -874,7 +844,7 @@ async fn watch_tracks(
               state.set_playlist(Some(playlist));
               drop(state);
               display.refresh();
-              watch_playlist(display, socket, 0, delay);
+              watch_playlist(display, 0, delay);
             }
           },
         );
@@ -1069,7 +1039,7 @@ fn show_volume(display: &Rc<Display>, volume: audio::Volume) {
     .model
     .borrow_mut()
     .volume_feedback
-    .replace((std::time::Instant::now(), volume));
+    .replace((Instant::now(), volume));
   if active.is_some() {
     return;
   }
@@ -1112,8 +1082,8 @@ fn write_volume(display: &Rc<Display>) {
   };
   state.audio_setting = true;
   drop(state);
-  let display = display.clone();
   background(
+    display,
     move || match (target, change) {
       (_, AudioChange::OutputStep(step)) => audio::step_output(step).map(Some),
       (Slider::Device(device), _) => audio::set(device, value).map(Some),
@@ -1130,7 +1100,7 @@ fn write_volume(display: &Rc<Display>) {
         result.map(|()| None)
       }
     },
-    move |result| {
+    move |display, result| {
       if let (AudioChange::OutputStep(_), Ok(Some(volume))) = (change, &result) {
         show_volume(&display, *volume);
       }
@@ -1172,8 +1142,8 @@ fn refresh_audio(display: &Rc<Display>) {
   }
   let revision = state.audio_revision;
   drop(state);
-  let display = display.clone();
   background(
+    display,
     move || {
       let graph = music_mix.then(audio::graph).and_then(|graph| graph.ok());
       (
@@ -1183,7 +1153,7 @@ fn refresh_audio(display: &Rc<Display>) {
         music_mix.then(|| graph.as_deref().map_or([None; 2], audio::music_levels)),
       )
     },
-    move |(output, input, streams, music)| {
+    move |display, (output, input, streams, music)| {
       let mut state = display.model.borrow_mut();
       if state.audio_revision != revision || state.track.player_pid != player {
         return;
@@ -1205,26 +1175,22 @@ fn refresh_audio(display: &Rc<Display>) {
   );
 }
 
-pub(crate) fn background<T: Send + 'static>(
+/// Runs `work` on a thread, then passes `owner` and its result to `done` on the main loop.
+pub(crate) fn background<S: 'static, T: Send + 'static>(
+  owner: &Rc<S>,
   work: impl FnOnce() -> T + Send + 'static,
-  done: impl FnOnce(T) + 'static,
+  done: impl FnOnce(Rc<S>, T) + 'static,
 ) {
+  let owner = owner.clone();
   let (send, receive) = async_channel::bounded(1);
   thread::spawn(move || {
     let _ = send.send_blocking(work());
   });
   MainContext::default().spawn_local(async move {
     if let Ok(value) = receive.recv().await {
-      done(value);
+      done(owner, value);
     }
   });
-}
-
-fn media_request<T: Send + 'static>(
-  work: impl FnOnce() -> Result<T> + Send + 'static,
-  done: impl FnOnce(std::result::Result<T, String>) + 'static,
-) {
-  background(move || work().map_err(|error| error.to_string()), done);
 }
 
 struct Display {
@@ -1234,11 +1200,32 @@ struct Display {
   wants_write: Cell<bool>,
   search_timer: RefCell<Option<(Instant, glib::SourceId)>>,
   model: Rc<RefCell<Model>>,
+  /// The YouTube Music player's control socket.
+  socket: PathBuf,
+  pinned: Vec<media::Playlist>,
 }
 
 impl Display {
   fn refresh(self: &Rc<Self>) {
     self.draw(true);
+  }
+
+  fn update<T>(self: &Rc<Self>, change: impl FnOnce(&mut Model) -> T) -> T {
+    let value = change(&mut self.model.borrow_mut());
+    self.refresh();
+    value
+  }
+
+  fn request<T: Send + 'static>(
+    self: &Rc<Self>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+    done: impl FnOnce(Rc<Self>, std::result::Result<T, String>) + 'static,
+  ) {
+    background(
+      self,
+      move || work().map_err(|error| error.to_string()),
+      done,
+    );
   }
 
   fn draw(self: &Rc<Self>, changed: bool) {
@@ -1339,11 +1326,10 @@ fn fetch_lyrics(display: &Rc<Display>) {
   let artist = state.track.artist.clone();
   let duration = state.track.duration;
   drop(state);
-  let display = display.clone();
   let request = song.clone();
-  media_request(
+  display.request(
     move || media::lyrics(&request, &title, &artist, duration),
-    move |result| {
+    move |display, result| {
       let mut state = display.model.borrow_mut();
       if state.lyrics_id != song || state.lyrics_metadata != with_metadata {
         return;
@@ -1383,10 +1369,9 @@ fn search_music(query: String, display: &Rc<Display>) {
   state.reset_music_scroll();
   drop(state);
   display.refresh();
-  let display = display.clone();
-  media_request(
+  display.request(
     move || media::search(&query),
-    move |result| {
+    move |display, result| {
       let mut state = display.model.borrow_mut();
       if state.search_revision != revision || !state.signed_in {
         return;
@@ -1421,13 +1406,10 @@ fn fetch_art(display: &Rc<Display>) {
   state.large_cover = Some((url.clone(), None));
   state.cover_accent = None;
   drop(state);
-  let display = display.clone();
   background(
-    move || {
-      let art = media::artwork(&url, 256);
-      (url, art)
-    },
-    move |(url, art)| {
+    display,
+    move || (media::artwork(&url, 256), url),
+    |display, (art, url)| {
       let mut state = display.model.borrow_mut();
       if let Some((cached, cover)) = &mut state.large_cover
         && *cached == url
@@ -1462,13 +1444,10 @@ fn fetch_small_covers(display: &Rc<Display>) {
       continue;
     }
     state.small_covers.insert(url.clone(), None);
-    let display = display.clone();
     background(
-      move || {
-        let art = media::artwork(&url, 64);
-        (url, art)
-      },
-      move |(url, art)| {
+      display,
+      move || (media::artwork(&url, 64), url),
+      |display, (art, url)| {
         let mut state = display.model.borrow_mut();
         if let Some(cover) = state.small_covers.get_mut(&url)
           && cover.is_none()
@@ -1482,17 +1461,17 @@ fn fetch_small_covers(display: &Rc<Display>) {
   }
 }
 
-fn watch_playlist(display: Rc<Display>, socket: PathBuf, epoch: u64, delay: u32) {
+fn watch_playlist(display: Rc<Display>, epoch: u64, delay: u32) {
   glib::timeout_add_seconds_local_once(delay, move || {
     if display.model.borrow().playlist_epoch != epoch {
       return;
     }
-    refresh_active(&display, &socket);
-    watch_playlist(display, socket, epoch, 15);
+    refresh_active(&display);
+    watch_playlist(display, epoch, 15);
   });
 }
 
-fn refresh_active(display: &Rc<Display>, socket: &Path) {
+fn refresh_active(display: &Rc<Display>) {
   let mut state = display.model.borrow_mut();
   if !state.signed_in || state.playlist_busy || state.playlist_syncing || !state.track.has_track() {
     return;
@@ -1507,11 +1486,10 @@ fn refresh_active(display: &Rc<Display>, socket: &Path) {
   let epoch = state.playlist_epoch;
   state.playlist_syncing = true;
   drop(state);
-  let socket = socket.to_owned();
-  let display = display.clone();
-  media_request(
+  let socket = display.socket.clone();
+  display.request(
     move || media::refresh_playlist(&socket, playlist, queue),
-    move |result| {
+    move |display, result| {
       let mut state = display.model.borrow_mut();
       if state.playlist_epoch != epoch {
         return;
