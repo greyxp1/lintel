@@ -512,8 +512,11 @@ impl AudioHelper {
 
 impl Drop for AudioHelper {
   fn drop(&mut self) {
-    let _ = self.0.kill();
-    let _ = self.0.wait();
+    // A child watch may have reaped it, so its pid could belong to another process.
+    if let Ok(None) = self.0.try_wait() {
+      let _ = self.0.kill();
+      let _ = self.0.wait();
+    }
   }
 }
 

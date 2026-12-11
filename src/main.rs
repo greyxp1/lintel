@@ -280,7 +280,7 @@ fn run() -> Result<()> {
   let fd = display.desktop.borrow().fd();
   let events = display.clone();
   let actions_router = router.clone();
-  let monitor = Rc::new(RefCell::new(None::<audio::AudioHelper>));
+  let monitor = Rc::new(RefCell::new(None::<(audio::AudioHelper, glib::SourceId)>));
   glib::unix_fd_add_local(
     fd,
     IOCondition::IN | IOCondition::HUP | IOCondition::ERR,
@@ -447,35 +447,27 @@ fn run() -> Result<()> {
           }
           Action::OpenAudio => watch_audio(display),
           Action::ToggleMonitor => {
-            if monitor.borrow_mut().take().is_some() {
+            if let Some((_, watch)) = monitor.borrow_mut().take() {
+              // The watch would otherwise report the helper reaped by its drop.
+              watch.remove();
               display.model.borrow_mut().monitoring = false;
             } else {
               match audio::AudioHelper::monitoring() {
                 Ok(helper) => {
-                  let pid = helper.pid();
-                  monitor.replace(Some(helper));
-                  let mut state = display.model.borrow_mut();
-                  state.monitoring = true;
-                  state.audio_error = None;
-                  drop(state);
-                  let monitor = monitor.clone();
-                  let display = display.clone();
-                  glib::timeout_add_local(Duration::from_millis(500), move || {
-                    let mut helper = monitor.borrow_mut();
-                    let Some(process) = helper.as_mut().filter(|process| process.pid() == pid)
-                    else {
-                      return ControlFlow::Break;
-                    };
-                    if !process.exited() {
-                      return ControlFlow::Continue;
-                    }
-                    helper.take();
-                    display.update(|state| {
+                  let pid = glib::Pid(helper.pid() as i32);
+                  let exited = monitor.clone();
+                  let exit_display = display.clone();
+                  let watch = glib::child_watch_add_local(pid, move |_, _| {
+                    exited.borrow_mut().take();
+                    exit_display.update(|state| {
                       state.monitoring = false;
                       state.audio_error = Some("Mic monitoring stopped".into());
                     });
-                    ControlFlow::Break
                   });
+                  monitor.replace(Some((helper, watch)));
+                  let mut state = display.model.borrow_mut();
+                  state.monitoring = true;
+                  state.audio_error = None;
                 }
                 Err(error) => display.model.borrow_mut().audio_error = Some(error.to_string()),
               }
