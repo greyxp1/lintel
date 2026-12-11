@@ -1071,16 +1071,13 @@ impl Desktop {
       surface.surface.set_input_region(Some(&region));
       region.destroy();
     }
-    let outline_height = surface
+    let (outline_height, wide) = surface
       .motion
       .as_ref()
       .filter(|motion| motion.closing.is_some())
-      .map_or(model.bar_height(), |motion| motion.from.max(HEIGHT));
-    let wide = surface
-      .motion
-      .as_ref()
-      .filter(|motion| motion.closing.is_some())
-      .map_or(model.wide_panel(), |motion| motion.wide);
+      .map_or((model.bar_height(), model.wide_panel()), |motion| {
+        (motion.from.max(HEIGHT), motion.wide)
+      });
     let blur_size = if kind == Layer::Bar {
       (visible_height, outline_height, wide)
     } else if kind == Layer::Picker {
