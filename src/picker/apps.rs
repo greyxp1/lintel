@@ -13,6 +13,7 @@ use gio::glib::variant::ToVariant;
 use gio::glib::{self, Variant};
 use gio::prelude::*;
 use gio::{Cancellable, DBusCallFlags, DesktopAppInfo};
+use rustix::process::setsid;
 use serde::{Deserialize, Serialize};
 
 use super::Haystack;
@@ -330,7 +331,7 @@ pub fn launch(app: &App) -> Result<(), String> {
     // SAFETY: setsid is async-signal-safe and runs in the forked child.
     unsafe {
       command.pre_exec(|| {
-        libc::setsid();
+        let _ = setsid();
         Ok(())
       });
     }
@@ -351,8 +352,7 @@ pub fn launch(app: &App) -> Result<(), String> {
       None::<&gio::AppLaunchContext>,
       glib::SpawnFlags::SEARCH_PATH,
       Some(Box::new(|| {
-        // SAFETY: setsid is async-signal-safe and runs in the forked child.
-        unsafe { libc::setsid() };
+        let _ = setsid();
       })),
       Some(&mut |_, pid| start_scope(id, pid.0)),
       Some(&null),

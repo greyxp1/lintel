@@ -6,6 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use std::{io, thread};
 
+use rustix::io::Errno;
+use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
 use serde_json::Value;
 
 pub const MUSIC_SINK: &str = "desktop_shell_music_sink";
@@ -468,15 +470,13 @@ pub struct AudioHelper(Child);
 impl AudioHelper {
   fn spawn(mut command: Command, stdout: Stdio) -> io::Result<Self> {
     command.stdin(Stdio::null()).stdout(stdout);
-    let parent = std::process::id() as libc::pid_t;
+    let parent = getpid();
     // Release the PipeWire streams and links even if the shell crashes.
     unsafe {
       command.pre_exec(move || {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-          return Err(io::Error::last_os_error());
-        }
-        if libc::getppid() != parent {
-          return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        set_parent_process_death_signal(Some(Signal::TERM))?;
+        if getppid() != Some(parent) {
+          return Err(Errno::SRCH.into());
         }
         Ok(())
       });

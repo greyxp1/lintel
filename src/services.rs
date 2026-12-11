@@ -121,7 +121,7 @@ fn notification_image(hints: &HashMap<String, Variant>, icon: &str) -> Option<ca
     if let Some(path) = local
       && let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
         .open(path)
       && file.metadata().is_ok_and(|metadata| metadata.is_file())
     {

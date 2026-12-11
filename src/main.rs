@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use audio::{Device, Route};
 use gio::glib::{self, ControlFlow, IOCondition, MainContext, MainLoop};
+use rustix::process::Signal;
 use services::Services;
 use ui::{Action, AudioChange, Model, MusicTab, Panel, Slider};
 use wayland::Desktop;
@@ -822,9 +823,9 @@ fn run() -> Result<()> {
     });
   }
   schedule_clock(refresh);
-  for signal in [libc::SIGINT, libc::SIGTERM] {
+  for signal in [Signal::INT, Signal::TERM] {
     let shutdown = main_loop.clone();
-    glib::unix_signal_add_local(signal, move || {
+    glib::unix_signal_add_local(signal.as_raw(), move || {
       shutdown.quit();
       ControlFlow::Break
     });

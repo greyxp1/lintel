@@ -586,7 +586,6 @@ dependencies = [
  "gio",
  "gob",
  "image",
- "libc",
  "memmap2",
  "pango",
  "pangocairo",
