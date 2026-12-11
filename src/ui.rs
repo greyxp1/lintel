@@ -934,7 +934,7 @@ impl Model {
     Some(target.song)
   }
 
-  fn hovering(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+  fn hovering(&self, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
     let pointer = match self.list_hover.get() {
       Some((top, bottom, offset)) => self.bar_pointer.and_then(|(px, py)| {
         (f64::from(top)..f64::from(bottom))
@@ -2950,7 +2950,7 @@ fn paint_timeline(cr: &Context, model: &Model) -> cairo::Result<()> {
   if duration > 0.0 {
     let filled = (f64::from(width) * (position / duration).clamp(0.0, 1.0)).round() as i32;
     if filled > 0 {
-      let hovered = model.hovering(x, y - 4, width, 12);
+      let hovered = model.hovering((x, y - 4, width, 12));
       let radius = 2.0_f64.min(f64::from(filled) / 2.0);
       let alpha = if hovered { 1.0 } else { 0.85 };
       fill_round(cr, (x, y, filled, 4), radius, model.music_accent(), alpha)?;
@@ -2964,7 +2964,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   let top = PANEL_Y + TRANSPORT_Y + model.player_shift();
   for index in 0..3 {
     let x = TRANSPORT_X + index * BUTTON_WIDTH;
-    if track.has_track() && model.hovering(x, top, BUTTON_WIDTH, 29) {
+    if track.has_track() && model.hovering((x, top, BUTTON_WIDTH, 29)) {
       fill_round(
         cr,
         (x + 2, 6, BUTTON_WIDTH - 4, 28),
@@ -2992,7 +2992,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     cr.fill()?;
   }
-  if model.can_remove_song() && model.hovering(PLAYER_REMOVE_X, top, TAB_WIDTH, 27) {
+  if model.can_remove_song() && model.hovering((PLAYER_REMOVE_X, top, TAB_WIDTH, 27)) {
     fill_round(cr, (PLAYER_REMOVE_X, 5, TAB_WIDTH, 27), 6.0, ERROR, 0.20)?;
   }
   let trash = f64::from(PLAYER_REMOVE_X + TAB_WIDTH / 2);
@@ -3016,7 +3016,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   cr.line_to(trash + 4.5, 18.0);
   cr.stroke()?;
 
-  if !model.playlist_busy && model.hovering(PLAYER_SIGN_OUT_X, top, TAB_WIDTH, 27) {
+  if !model.playlist_busy && model.hovering((PLAYER_SIGN_OUT_X, top, TAB_WIDTH, 27)) {
     fill_round(
       cr,
       (PLAYER_SIGN_OUT_X, 5, TAB_WIDTH, 27),
@@ -3126,7 +3126,7 @@ fn row_title(
   row_height: i32,
   weight: Weight,
 ) -> cairo::Result<()> {
-  let hovered = model.hovering(MUSIC_LEFT - 4, row_top, PLAYER_X - MUSIC_LEFT, row_height);
+  let hovered = model.hovering((MUSIC_LEFT - 4, row_top, PLAYER_X - MUSIC_LEFT, row_height));
   let started = hovered.then(|| {
     let key = (row_top - LIST_Y).max(0) as usize;
     let start = model
@@ -3252,7 +3252,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   let left = MUSIC_LEFT;
   let width = PLAYER_X - left - 8;
   let tab = |x: i32, width: i32, active: bool| {
-    let hovered = model.hovering(x, TAB_Y, width, MUSIC_TAB_HEIGHT);
+    let hovered = model.hovering((x, TAB_Y, width, MUSIC_TAB_HEIGHT));
     if active || hovered {
       let alpha = if hovered { 0.25 } else { 0.16 };
       let rect = (x + 1, TAB_Y, width - 3, MUSIC_TAB_HEIGHT);
@@ -3285,10 +3285,11 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
 
   if model.lyrics_view() {
     if model.lyrics_scrolled && model.lyric_marker().is_some() {
-      let hovered = model.hovering(FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT);
+      let rect = (FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT);
+      let hovered = model.hovering(rect);
       fill_round(
         cr,
-        (FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT),
+        rect,
         7.0,
         model.music_accent(),
         if hovered { 0.24 } else { 0.13 },
@@ -3330,14 +3331,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     label(cr, text, (left, y + 7, width), size, Normal, Left);
   };
   let search_highlight = |row, y| -> cairo::Result<()> {
-    if model.search_row == Some(row) || model.hovering(left - 4, y, width + 4, RESULTS_ROW - 2) {
-      fill_round(
-        cr,
-        (left - 4, y, width + 4, RESULTS_ROW - 2),
-        6.0,
-        model.music_accent(),
-        0.17,
-      )?;
+    let rect = (left - 4, y, width + 4, RESULTS_ROW - 2);
+    if model.search_row == Some(row) || model.hovering(rect) {
+      fill_round(cr, rect, 6.0, model.music_accent(), 0.17)?;
     }
     Ok(())
   };
@@ -3361,11 +3357,12 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             },
             |loading| loading == &list.id,
           );
-          let hovered = model.hovering(left - 4, y, width + 4, PLAYLIST_ROW - 3);
+          let rect = (left - 4, y, width + 4, PLAYLIST_ROW - 3);
+          let hovered = model.hovering(rect);
           if selected || hovered {
             fill_round(
               cr,
-              (left - 4, y, width + 4, PLAYLIST_ROW - 3),
+              rect,
               7.0,
               model.music_accent(),
               if hovered { 0.23 } else { 0.16 },
@@ -3400,10 +3397,11 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             .queue_drag
             .as_ref()
             .is_some_and(|drag| drag.from == index);
-          if dragged || model.hovering(left - 4, y, width + 4, QUEUE_ROW - 2) {
+          let rect = (left - 4, y, width + 4, QUEUE_ROW - 2);
+          if dragged || model.hovering(rect) {
             fill_round(
               cr,
-              (left - 4, y, width + 4, QUEUE_ROW - 2),
+              rect,
               6.0,
               model.music_accent(),
               if dragged { 0.29 } else { 0.17 },
@@ -3426,10 +3424,11 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     MusicTab::Lyrics => unreachable!(),
     MusicTab::Search if let Some(target) = &model.playlist_target => {
-      let hovered = model.hovering(left - 4, LIST_Y, width + 4, 32);
+      let rect = (left - 4, LIST_Y, width + 4, 32);
+      let hovered = model.hovering(rect);
       fill_round(
         cr,
-        (left - 4, LIST_Y, width + 4, 32),
+        rect,
         7.0,
         model.music_accent(),
         if hovered { 0.23 } else { 0.14 },
@@ -3517,7 +3516,8 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             Normal,
             Left,
           );
-          let hovered = model.hovering(SAVE_X, y + 6, SAVE_WIDTH, 30);
+          let rect = (SAVE_X, y + 6, SAVE_WIDTH, 30);
+          let hovered = model.hovering(rect);
           let alpha = if model.adding_song {
             0.08
           } else if hovered {
@@ -3525,13 +3525,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           } else {
             0.13
           };
-          fill_round(
-            cr,
-            (SAVE_X, y + 6, SAVE_WIDTH, 30),
-            7.0,
-            model.music_accent(),
-            alpha,
-          )?;
+          fill_round(cr, rect, 7.0, model.music_accent(), alpha)?;
           color(
             cr,
             if model.adding_song {
@@ -3738,7 +3732,8 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
     // The row's visible top and bottom.
     let top = (y.floor() as i32).max(LYRICS_TOP);
     let bottom = ((y + f64::from(height)).ceil() as i32).min(LYRICS_BOTTOM);
-    let hovered = current.is_some() && model.hovering(LYRICS_LEFT, top, LYRICS_WIDTH, bottom - top);
+    let hovered =
+      current.is_some() && model.hovering((LYRICS_LEFT, top, LYRICS_WIDTH, bottom - top));
     match row {
       LyricRow::Break { end, .. } => {
         let center_x = f64::from(LYRICS_LEFT + LYRICS_WIDTH / 2);
@@ -3954,17 +3949,9 @@ fn paint_music_confirmation(
     ("Cancel", left, 0x45475a),
     (confirm, left + width - half, ERROR),
   ] {
-    fill_round(
-      cr,
-      (x, y, half, 24),
-      6.0,
-      accent,
-      if model.hovering(x, y, half, 24) {
-        0.75
-      } else {
-        0.40
-      },
-    )?;
+    let rect = (x, y, half, 24);
+    let alpha = if model.hovering(rect) { 0.75 } else { 0.40 };
+    fill_round(cr, rect, 6.0, accent, alpha)?;
     color(cr, TEXT, 1.0);
     label(cr, text, (x, y + 4, half), 12, Semibold, Center);
   }
@@ -4278,7 +4265,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     )?;
     for (section, name, x, width) in model.history_tabs() {
       let selected = model.history_tab == section;
-      let hovered = model.hovering(x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
+      let hovered = model.hovering((x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT));
       let rect = (x, HISTORY_TAB_Y, width, HISTORY_TAB_HEIGHT);
       segment(cr, rect, 3, selected, hovered)?;
       let weight = if selected { Semibold } else { Normal };
@@ -4326,15 +4313,11 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       let notice = &model.notices[index];
       let dismiss_x = PANEL_X + PANEL_WIDTH - 36;
       let dismiss_y = y + 3;
-      let close_hovered = model.hovering(dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE);
-      if model.hovering(left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
-        fill_round(
-          cr,
-          (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
-          6.0,
-          ACCENT,
-          0.12,
-        )?;
+      let close_hovered =
+        model.hovering((dismiss_x, dismiss_y, POPUP_CLOSE_SIZE, POPUP_CLOSE_SIZE));
+      let rect = (left - 4, y - 2, PANEL_WIDTH - 16, ROW_HEIGHT - 2);
+      if model.hovering(rect) {
+        fill_round(cr, rect, 6.0, ACCENT, 0.12)?;
       }
       if !notice.seen {
         color(cr, ACCENT, 1.0);
@@ -4391,14 +4374,9 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       VISIBLE_ROWS as i32 * ROW_HEIGHT,
     );
     paint_scrolled(cr, model, clip, model.trays.iter(), |_, y, item| {
-      if model.hovering(left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2) {
-        fill_round(
-          cr,
-          (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2),
-          6.0,
-          ACCENT,
-          0.12,
-        )?;
+      let rect = (left - 4, y, PANEL_WIDTH - 16, ROW_HEIGHT - 2);
+      if model.hovering(rect) {
+        fill_round(cr, rect, 6.0, ACCENT, 0.12)?;
       }
       picture(cr, item.image.as_ref(), left, y + 4, 26, "•")?;
       color(cr, TEXT, 1.0);
@@ -4441,7 +4419,7 @@ fn text_button(
   text: &str,
   rect: (i32, i32, i32, i32),
 ) -> cairo::Result<()> {
-  let hovered = model.hovering(rect.0, rect.1, rect.2, rect.3);
+  let hovered = model.hovering(rect);
   fill_round(cr, rect, 7.0, TEXT, if hovered { 0.15 } else { 0.07 })?;
   color(cr, if hovered { TEXT } else { DIM }, 1.0);
   label_middle(cr, text, rect, 12, Semibold, Center);
@@ -4469,14 +4447,9 @@ fn segment(
 }
 
 fn calendar_chevron(cr: &Context, model: &Model, x: i32, forward: bool) -> cairo::Result<()> {
-  if model.hovering(x, CALENDAR_NAV_Y, CALENDAR_NAV_SIZE, CALENDAR_NAV_SIZE) {
-    fill_round(
-      cr,
-      (x, CALENDAR_NAV_Y, CALENDAR_NAV_SIZE, CALENDAR_NAV_SIZE),
-      6.0,
-      ACCENT,
-      0.25,
-    )?;
+  let rect = (x, CALENDAR_NAV_Y, CALENDAR_NAV_SIZE, CALENDAR_NAV_SIZE);
+  if model.hovering(rect) {
+    fill_round(cr, rect, 6.0, ACCENT, 0.25)?;
   }
   let center = f64::from(x + CALENDAR_NAV_SIZE / 2);
   let middle = f64::from(CALENDAR_NAV_Y + CALENDAR_NAV_SIZE / 2);
@@ -4536,7 +4509,7 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
   )?;
   for (view, name, x, width) in model.calendar_tabs() {
     let selected = model.calendar_view == view;
-    let hovered = model.hovering(x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE);
+    let hovered = model.hovering((x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE));
     segment(
       cr,
       (x, CALENDAR_NAV_Y, width, CALENDAR_NAV_SIZE),
@@ -4618,7 +4591,7 @@ fn paint_calendar(cr: &Context, model: &Model) -> cairo::Result<()> {
       color(cr, ACCENT, 0.9);
       cr.set_line_width(1.5);
       cr.stroke()?;
-    } else if day != today && model.hovering(x, y, CALENDAR_CELL, CALENDAR_ROW) {
+    } else if day != today && model.hovering((x, y, CALENDAR_CELL, CALENDAR_ROW)) {
       fill_round(
         cr,
         (circle_x, circle_y, CALENDAR_DAY, CALENDAR_DAY),
