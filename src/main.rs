@@ -1119,11 +1119,12 @@ fn refresh_audio(display: &Rc<Display>) {
   let display = display.clone();
   background(
     move || {
+      let graph = music_mix.then(audio::graph).and_then(|graph| graph.ok());
       (
         audio::get(Device::Output).ok(),
         audio::get(Device::Input).ok(),
-        audio::streams(player, music_mix),
-        music_mix.then(audio::music_levels),
+        audio::streams(player, graph.as_deref()),
+        music_mix.then(|| graph.as_deref().map_or([None; 2], audio::music_levels)),
       )
     },
     move |(output, input, streams, music)| {

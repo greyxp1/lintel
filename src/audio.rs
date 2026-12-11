@@ -69,12 +69,8 @@ pub struct Stream {
   pub music: bool,
 }
 
-pub fn streams(player: u32, split_music: bool) -> Vec<Stream> {
-  let music_inputs = if split_music {
-    music_stream_ids().unwrap_or_default()
-  } else {
-    Vec::new()
-  };
+pub fn streams(player: u32, graph: Option<&[Value]>) -> Vec<Stream> {
+  let music_inputs = graph.and_then(music_stream_ids).unwrap_or_default();
   let mut streams: Vec<Stream> = Vec::new();
   for (kind, recording) in [("sink-inputs", false), ("source-outputs", true)] {
     let Ok(output) = Command::new("pactl")
@@ -261,13 +257,10 @@ pub fn set_music(channel: MusicChannel, node: u64, value: Option<u8>) -> io::Res
   Ok(volume)
 }
 
-pub fn music_levels() -> [Option<(u64, Volume)>; 2] {
+pub fn music_levels(objects: &[Value]) -> [Option<(u64, Volume)>; 2] {
   let mut saved = saved_music();
-  let Ok(objects) = graph() else {
-    return [None; 2];
-  };
   let levels = MusicChannel::ALL.map(|channel| {
-    let object = find_node(&objects, channel.node())?;
+    let object = find_node(objects, channel.node())?;
     let node = id(object)?;
     let props = &object["info"]["params"]["Props"][0];
     let gain = props["channelVolumes"]
@@ -414,7 +407,7 @@ pub fn route_worker() -> (
   (send, updates, worker)
 }
 
-fn graph() -> io::Result<Vec<Value>> {
+pub fn graph() -> io::Result<Vec<Value>> {
   let output = Command::new("pw-dump").output()?;
   if !output.status.success() {
     return Err(io::Error::other("PipeWire is unavailable"));
@@ -436,9 +429,8 @@ fn find_node<'a>(objects: &'a [Value], name: &str) -> Option<&'a Value> {
   })
 }
 
-fn music_stream_ids() -> Option<Vec<u64>> {
-  let objects = graph().ok()?;
-  let sink = id(find_node(&objects, MUSIC_SINK)?)?;
+fn music_stream_ids(objects: &[Value]) -> Option<Vec<u64>> {
+  let sink = id(find_node(objects, MUSIC_SINK)?)?;
   Some(
     objects
       .iter()
