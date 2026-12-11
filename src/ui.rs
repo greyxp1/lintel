@@ -4341,18 +4341,13 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       }
     }
     if model.clearable() {
-      let y = model.clear_y();
-      let hovered = model.hovering(HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT);
-      fill_round(
-        cr,
-        (HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT),
-        7.0,
-        TEXT,
-        if hovered { 0.15 } else { 0.07 },
-      )?;
-      color(cr, if hovered { TEXT } else { DIM }, 1.0);
-      let rect = (HISTORY_TAB_X, y, HISTORY_TRACK_WIDTH, CLEAR_HEIGHT);
-      label_middle(cr, "Clear", rect, 12, Semibold, Center);
+      let rect = (
+        HISTORY_TAB_X,
+        model.clear_y(),
+        HISTORY_TRACK_WIDTH,
+        CLEAR_HEIGHT,
+      );
+      text_button(cr, model, "Clear", rect)?;
     }
     let clip = (
       PANEL_X,
@@ -4472,6 +4467,20 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
   Ok(())
 }
 
+/// Paints a plain button that brightens while hovered.
+fn text_button(
+  cr: &Context,
+  model: &Model,
+  text: &str,
+  rect: (i32, i32, i32, i32),
+) -> cairo::Result<()> {
+  let hovered = model.hovering(rect.0, rect.1, rect.2, rect.3);
+  fill_round(cr, rect, 7.0, TEXT, if hovered { 0.15 } else { 0.07 })?;
+  color(cr, if hovered { TEXT } else { DIM }, 1.0);
+  label_middle(cr, text, rect, 12, Semibold, Center);
+  Ok(())
+}
+
 /// Paints the pill under a selected or hovered tab of a segmented control, inset by `inset`.
 fn segment(
   cr: &Context,
@@ -4547,23 +4556,8 @@ fn paint_calendar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     );
   }
   if away {
-    let hovered = model.hovering(header.today, CALENDAR_NAV_Y, TODAY_WIDTH, CALENDAR_NAV_SIZE);
-    fill_round(
-      cr,
-      (header.today, CALENDAR_NAV_Y, TODAY_WIDTH, CALENDAR_NAV_SIZE),
-      7.0,
-      TEXT,
-      if hovered { 0.15 } else { 0.07 },
-    )?;
-    color(cr, if hovered { TEXT } else { DIM }, 1.0);
-    header_label(
-      cr,
-      "Today",
-      (header.today, TODAY_WIDTH),
-      12,
-      Semibold,
-      Center,
-    );
+    let rect = (header.today, CALENDAR_NAV_Y, TODAY_WIDTH, CALENDAR_NAV_SIZE);
+    text_button(cr, model, "Today", rect)?;
   }
   let track = header.previous - 6 - header.tabs;
   fill_round(
