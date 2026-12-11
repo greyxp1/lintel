@@ -534,8 +534,7 @@ impl Services {
     if let Some(duration) = duration {
       self.schedule_expiry(id, duration);
     }
-    self.sync_hover();
-    (self.refresh)();
+    self.hover_popup();
     id
   }
 
@@ -667,8 +666,7 @@ impl Services {
       model.notices.remove(index);
     }
     drop(model);
-    self.sync_hover();
-    (self.refresh)();
+    self.hover_popup();
   }
 
   pub fn invoke(self: &Rc<Self>, id: u32, action: &str) {
