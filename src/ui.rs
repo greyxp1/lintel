@@ -2499,13 +2499,7 @@ fn paint_scrolled<T>(
   let (pitch, top, _) = model.list_frame();
   let rows = model.list_rows(offset);
   cr.save()?;
-  cr.rectangle(
-    f64::from(x),
-    f64::from(y),
-    f64::from(width),
-    f64::from(height),
-  );
-  cr.clip();
+  clip(cr, (x, y, width, height));
   cr.translate(0.0, -offset);
   model.list_hover.set(Some((y, y + height, offset)));
   let result = (items.enumerate().skip(rows.start).take(rows.len()))
@@ -2728,6 +2722,12 @@ pub(crate) fn round(cr: &Context, x: i32, y: i32, w: i32, h: i32, radius: f64) {
   cr.arc(x + radius, y + h - radius, radius, half_pi, 2.0 * half_pi);
   cr.arc(x + radius, y + radius, radius, 2.0 * half_pi, 3.0 * half_pi);
   cr.close_path();
+}
+
+/// Clips to the rectangle at `x`, `y` sized `w` by `h`.
+fn clip(cr: &Context, (x, y, w, h): (i32, i32, i32, i32)) {
+  cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+  cr.clip();
 }
 
 pub(crate) fn fill_round(
@@ -3139,13 +3139,7 @@ fn marquee(
     ((phase - 1.0) * 42.0).max(0.0)
   });
   cr.save()?;
-  cr.rectangle(
-    f64::from(x),
-    f64::from(y),
-    f64::from(width),
-    f64::from(height + 2),
-  );
-  cr.clip();
+  clip(cr, (x, y, width, height + 2));
   cr.push_group();
   cr.move_to(f64::from(x) - offset, f64::from(y));
   pangocairo::functions::show_layout(cr, &layout);
@@ -3217,8 +3211,7 @@ fn player_title(cr: &Context, model: &Model) -> cairo::Result<()> {
     .map_or(model.track.title.as_str(), |(song, _)| song.title.as_str());
   let (x, y, width, height) = player_title_bounds(model);
   cr.save()?;
-  cr.rectangle(x.into(), y.into(), width.into(), height.into());
-  cr.clip();
+  clip(cr, (x, y, width, height));
   let start = model.title_scroll.get().unwrap_or_else(Instant::now);
   model.title_scroll.set(Some(start));
   color(cr, TEXT, 1.0);
@@ -3390,13 +3383,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   let rows_clip = (left - 4, top, PLAYER_X - left + 4, bottom - top);
   model.row_animating.set(false);
   cr.save()?;
-  cr.rectangle(
-    f64::from(left - 4),
-    f64::from(LIST_Y),
-    f64::from(PLAYER_X - left + 4),
-    f64::from(bottom - LIST_Y),
-  );
-  cr.clip();
+  clip(cr, (left - 4, LIST_Y, PLAYER_X - left + 4, bottom - LIST_Y));
   if fade {
     cr.push_group();
   }
@@ -3653,23 +3640,11 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.pop_group_to_source()?;
     if top != LIST_Y {
       cr.save()?;
-      cr.rectangle(
-        f64::from(left - 4),
-        f64::from(LIST_Y),
-        f64::from(PLAYER_X - left + 4),
-        f64::from(top - LIST_Y),
-      );
-      cr.clip();
+      clip(cr, (left - 4, LIST_Y, PLAYER_X - left + 4, top - LIST_Y));
       cr.paint()?;
       cr.restore()?;
     }
-    cr.rectangle(
-      f64::from(left - 4),
-      f64::from(top),
-      f64::from(PLAYER_X - left + 4),
-      f64::from(bottom - top),
-    );
-    cr.clip();
+    clip(cr, rows_clip);
     cr.mask(edge_mask(
       f64::from(top),
       f64::from(bottom),
@@ -3834,13 +3809,15 @@ fn paint_lyrics(cr: &Context, model: &Model) -> cairo::Result<()> {
   let mut y = f64::from(LYRICS_TOP) - offset;
   let elapsed = model.playback_position();
   cr.save()?;
-  cr.rectangle(
-    f64::from(LYRICS_LEFT),
-    f64::from(LYRICS_TOP),
-    f64::from(LYRICS_WIDTH),
-    f64::from(LYRICS_BOTTOM - LYRICS_TOP),
+  clip(
+    cr,
+    (
+      LYRICS_LEFT,
+      LYRICS_TOP,
+      LYRICS_WIDTH,
+      LYRICS_BOTTOM - LYRICS_TOP,
+    ),
   );
-  cr.clip();
   cr.push_group();
   let below = f64::from(heights.iter().sum::<i32>() - (LYRICS_BOTTOM - LYRICS_TOP)) - offset;
   for ((row_index, row), height) in rows.iter().copied().enumerate().zip(heights) {
@@ -4906,23 +4883,11 @@ fn paint_week_item(
   let (last_top, text_height, start, _) = lines[lines.len() - 1];
   let text_y = y + padding_y + (height - text_height).max(0) / 2;
   cr.save()?;
-  cr.rectangle(
-    f64::from(left),
-    f64::from(y + padding_y),
-    f64::from(width),
-    f64::from(height),
-  );
-  cr.clip();
+  clip(cr, (left, y + padding_y, width, height));
   color(cr, WEEK_INK, 1.0);
   cr.save()?;
   if cut {
-    cr.rectangle(
-      f64::from(left),
-      f64::from(text_y),
-      f64::from(width),
-      f64::from(last_top),
-    );
-    cr.clip();
+    clip(cr, (left, text_y, width, last_top));
   }
   cr.move_to(f64::from(left), f64::from(text_y));
   pangocairo::functions::show_layout(cr, &layout);
@@ -5043,13 +5008,15 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
   // The gutter reaches above the timeline so the first label shows whole, and labels fade out
   // at the edges instead of being cut in half.
   cr.save()?;
-  cr.rectangle(
-    f64::from(WEEK_LEFT),
-    f64::from(top - 2 * WEEK_LABEL_FADE),
-    f64::from(WEEK_GUTTER),
-    f64::from(WEEK_VIEW_HEIGHT + 2 * WEEK_LABEL_FADE),
+  clip(
+    cr,
+    (
+      WEEK_LEFT,
+      top - 2 * WEEK_LABEL_FADE,
+      WEEK_GUTTER,
+      WEEK_VIEW_HEIGHT + 2 * WEEK_LABEL_FADE,
+    ),
   );
-  cr.clip();
   cr.translate(0.0, -shift);
   let fade = |distance: i32| (f64::from(distance) / f64::from(WEEK_LABEL_FADE)).clamp(0.0, 1.0);
   for hour in 0..24 {
@@ -5061,13 +5028,7 @@ fn paint_week(cr: &Context, model: &Model) -> cairo::Result<()> {
   }
   cr.restore()?;
   cr.save()?;
-  cr.rectangle(
-    f64::from(WEEK_COLUMNS_X),
-    f64::from(top),
-    f64::from(columns),
-    f64::from(WEEK_VIEW_HEIGHT),
-  );
-  cr.clip();
+  clip(cr, (WEEK_COLUMNS_X, top, columns, WEEK_VIEW_HEIGHT));
   cr.save()?;
   cr.translate(0.0, -shift);
   let first_hour = (top - origin) / WEEK_HOUR;
