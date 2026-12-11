@@ -1,15 +1,14 @@
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use gio::glib::{self, DateTime, MainContext};
+use async_channel::{Receiver, Sender};
+use gio::glib::{self, DateTime, JoinHandle, MainContext};
+use rustix::process::{Pid, Signal, kill_process};
 use serde::Deserialize;
 
 use crate::services::{DEFAULT_TIMEOUT, Services};
@@ -81,22 +80,14 @@ pub enum State {
 }
 
 enum Event {
-  Started,
-  Saved(PathBuf),
-  Failed(&'static str),
+  Stop,
+  Exited(ExitStatus),
 }
 
-/// A recorder thread and the channel that asks it to stop.
+/// A recorder task and the channel that carries stop requests and its recorder's exit.
 struct Session {
-  stop: Sender<()>,
-  thread: JoinHandle<()>,
-}
-
-impl Session {
-  fn finish(self) {
-    let _ = self.stop.send(());
-    let _ = self.thread.join();
-  }
+  events: Sender<Event>,
+  task: JoinHandle<()>,
 }
 
 pub struct Recorder {
@@ -109,6 +100,7 @@ pub struct Recorder {
   session: RefCell<Option<Session>>,
   replay_session: RefCell<Option<Session>>,
   saving: Cell<bool>,
+  closing: Cell<bool>,
 }
 
 impl Recorder {
@@ -157,15 +149,19 @@ impl Recorder {
       session: RefCell::default(),
       replay_session: RefCell::default(),
       saving: Cell::new(false),
+      closing: Cell::new(false),
     });
     if let Some(args) = recorder.replay.clone() {
-      let (stop, requests) = mpsc::channel();
+      let (events, updates) = async_channel::unbounded();
       let output = recorder.output.clone();
       let socket = recorder.replay_socket();
-      let thread = thread::spawn(move || supervise_replay(&args, &output, &socket, &requests));
+      let sender = events.clone();
+      let task = MainContext::default().spawn_local(async move {
+        supervise_replay(&args, &output, &socket, &sender, &updates).await;
+      });
       recorder
         .replay_session
-        .replace(Some(Session { stop, thread }));
+        .replace(Some(Session { events, task }));
     }
     recorder
   }
@@ -184,18 +180,20 @@ impl Recorder {
 
   fn set_state(&self, state: State) {
     self.display.model.borrow_mut().recording = state;
-    self.display.refresh();
+    if !self.closing.get() {
+      self.display.refresh();
+    }
   }
 
   pub fn toggle(self: &Rc<Self>) {
     match self.state() {
-      State::Idle => {
+      State::Idle if !self.closing.get() => {
         if let Err(error) = self.start() {
           self.failed(&error.to_string());
         }
       }
       State::Recording { .. } => self.stop(),
-      State::Starting | State::Stopping => {}
+      _ => {}
     }
   }
 
@@ -204,7 +202,7 @@ impl Recorder {
       return;
     }
     if let Some(session) = &*self.session.borrow() {
-      let _ = session.stop.send(());
+      let _ = session.events.try_send(Event::Stop);
     }
     self.set_state(State::Stopping);
   }
@@ -214,9 +212,6 @@ impl Recorder {
       .manual
       .as_ref()
       .ok_or("Manual recording is disabled.")?;
-    if let Some(previous) = self.session.take() {
-      let _ = previous.thread.join();
-    }
     std::fs::create_dir_all(&self.output)?;
     let socket = self.manual_socket();
     let _ = std::fs::remove_file(&socket);
@@ -227,56 +222,78 @@ impl Recorder {
       .and_then(|time| time.format("%Y-%m-%d_%H-%M-%S"))
       .map_err(|_| "Could not read the local time.")?;
     let token = glib::user_config_dir().join("gpu-screen-recorder/manual-restore-token");
-    let child = recorder()
-      .args(["-v", "no", "-w", "portal"])
-      .args(args)
-      .args([
-        "-restore-portal-session",
-        "yes",
-        "-portal-session-token-filepath",
-      ])
-      .arg(token)
-      .arg("-ipc")
-      .arg(&socket)
-      .arg("-o")
-      .arg(
-        self
-          .output
-          .join(format!("Video_{stamp}-{:09}.mp4", now.subsec_nanos())),
-      )
-      .spawn()
-      .map_err(|error| format!("Could not run {RECORDER}: {error}"))?;
-    let (stop, requests) = mpsc::channel();
     let (events, updates) = async_channel::unbounded();
-    let thread = thread::spawn(move || {
-      record(child, &socket, &requests, |event| {
-        let _ = events.send_blocking(event);
-      });
-    });
-    self.session.replace(Some(Session { stop, thread }));
+    let pid = spawn(
+      recorder()
+        .args(["-v", "no", "-w", "portal"])
+        .args(args)
+        .args([
+          "-restore-portal-session",
+          "yes",
+          "-portal-session-token-filepath",
+        ])
+        .arg(token)
+        .arg("-ipc")
+        .arg(&socket)
+        .arg("-o")
+        .arg(
+          self
+            .output
+            .join(format!("Video_{stamp}-{:09}.mp4", now.subsec_nanos())),
+        ),
+      &events,
+    )
+    .map_err(|error| format!("Could not run {RECORDER}: {error}"))?;
     self.set_state(State::Starting);
     let recorder = self.clone();
-    MainContext::default().spawn_local(async move {
-      while let Ok(event) = updates.recv().await {
-        match event {
-          Event::Started => {
-            let started_at = Instant::now();
-            recorder.set_state(State::Recording { started_at });
-            recorder.notify("Recording started", String::new(), DEFAULT_TIMEOUT / 2);
-            tick(recorder.display.clone(), started_at);
-          }
-          Event::Saved(path) => {
-            recorder.set_state(State::Idle);
-            recorder.saved(&path);
-          }
-          Event::Failed(error) => {
-            recorder.set_state(State::Idle);
-            recorder.failed(error);
-          }
-        }
+    let task = MainContext::default().spawn_local(async move {
+      let result = recorder.record(pid, &socket, &updates).await;
+      recorder.set_state(State::Idle);
+      match result {
+        Ok(path) => recorder.saved(&path),
+        Err(error) => recorder.failed(error),
       }
     });
+    self.session.replace(Some(Session { events, task }));
     Ok(())
+  }
+
+  async fn record(
+    &self,
+    pid: Pid,
+    socket: &Path,
+    events: &Receiver<Event>,
+  ) -> std::result::Result<PathBuf, &'static str> {
+    // The socket listens before capture starts, so readiness needs a command reply.
+    let deadline = Instant::now() + START_TIMEOUT;
+    while gsr_cli(socket, &["set-paused", "false"], PROBE_TIMEOUT)
+      .await
+      .is_none()
+    {
+      match glib::future_with_timeout(POLL, events.recv()).await {
+        Err(_) if Instant::now() < deadline => {}
+        Ok(Ok(Event::Exited(_))) => return Err("Recording did not start."),
+        _ => {
+          reap(pid, events, Duration::ZERO).await;
+          return Err("Recording did not start.");
+        }
+      }
+    }
+    let started_at = Instant::now();
+    self.set_state(State::Recording { started_at });
+    self.notify("Recording started", String::new(), DEFAULT_TIMEOUT / 2);
+    tick(self.display.clone(), started_at);
+    if let Ok(Event::Exited(_)) = events.recv().await {
+      return Err("Recording stopped unexpectedly.");
+    }
+    let path = gsr_cli(socket, &["stop"], COMMAND_TIMEOUT).await;
+    let grace = if path.is_some() {
+      Duration::from_secs(5)
+    } else {
+      Duration::ZERO
+    };
+    reap(pid, events, grace).await;
+    saved_file(path).await.ok_or("Could not save recording.")
   }
 
   pub fn save_replay(self: &Rc<Self>) {
@@ -284,30 +301,43 @@ impl Recorder {
       self.failed("Replay is disabled.");
       return;
     }
-    if self.saving.replace(true) {
+    if self.closing.get() || self.saving.replace(true) {
       return;
     }
     let socket = self.replay_socket();
     let recorder = self.clone();
-    crate::background(
-      move || saved_file(gsr_cli(&socket, &["save-replay"], COMMAND_TIMEOUT)),
-      move |path| {
-        recorder.saving.set(false);
-        match path {
-          Some(path) => recorder.saved(&path),
-          None => recorder.failed("Could not save replay."),
-        }
-      },
-    );
+    MainContext::default().spawn_local(async move {
+      let path = saved_file(gsr_cli(&socket, &["save-replay"], COMMAND_TIMEOUT).await).await;
+      recorder.saving.set(false);
+      match path {
+        Some(path) => recorder.saved(&path),
+        None => recorder.failed("Could not save replay."),
+      }
+    });
   }
 
   /// Stops manual recording, saving it, and discards the replay buffer.
   pub fn shutdown(&self) {
-    for session in [&self.session, &self.replay_session] {
-      if let Some(session) = session.take() {
-        session.finish();
-      }
+    // Draining the recorder tasks still dispatches input and D-Bus calls, which must not start
+    // recorders or show popups.
+    self.closing.set(true);
+    self.display.model.borrow_mut().recording = State::Stopping;
+    let sessions: Vec<_> = [&self.session, &self.replay_session]
+      .into_iter()
+      .filter_map(RefCell::take)
+      .collect();
+    if sessions.is_empty() {
+      return;
     }
+    for session in &sessions {
+      let _ = session.events.try_send(Event::Stop);
+    }
+    // The main loop has quit, so the recorder tasks need the context driven until they finish.
+    MainContext::default().block_on(async {
+      for session in sessions {
+        let _ = session.task.await;
+      }
+    });
   }
 
   fn saved(&self, path: &Path) {
@@ -319,6 +349,9 @@ impl Recorder {
   }
 
   fn notify(&self, summary: &str, body: String, timeout: Duration) {
+    if self.closing.get() {
+      return;
+    }
     self.services.notify_local(
       "recording".into(),
       Notice {
@@ -363,47 +396,24 @@ fn recorder() -> Command {
   command
 }
 
-fn record(mut child: Child, socket: &Path, stop: &Receiver<()>, send: impl Fn(Event)) {
-  // The socket listens before capture starts, so readiness needs a command reply.
-  let deadline = Instant::now() + START_TIMEOUT;
-  while gsr_cli(socket, &["set-paused", "false"], PROBE_TIMEOUT).is_none() {
-    if exited(&mut child) {
-      send(Event::Failed("Recording did not start."));
-      return;
-    }
-    if Instant::now() >= deadline || stop.recv_timeout(POLL).is_ok() {
-      reap(&mut child, Duration::ZERO);
-      send(Event::Failed("Recording did not start."));
-      return;
-    }
-  }
-  send(Event::Started);
-  loop {
-    match stop.recv_timeout(POLL * 5) {
-      Err(RecvTimeoutError::Timeout) if exited(&mut child) => {
-        send(Event::Failed("Recording stopped unexpectedly."));
-        return;
-      }
-      Err(RecvTimeoutError::Timeout) => {}
-      _ => break,
-    }
-  }
-  let path = gsr_cli(socket, &["stop"], COMMAND_TIMEOUT);
-  reap(
-    &mut child,
-    if path.is_some() {
-      Duration::from_secs(5)
-    } else {
-      Duration::ZERO
-    },
-  );
-  send(match saved_file(path) {
-    Some(path) => Event::Saved(path),
-    None => Event::Failed("Could not save recording."),
+/// Spawns a recorder whose exit is reported on `events`.
+fn spawn(command: &mut Command, events: &Sender<Event>) -> std::io::Result<Pid> {
+  let child = command.spawn()?;
+  let pid = Pid::from_child(&child);
+  let events = events.clone();
+  glib::child_watch_add_local(glib::Pid(pid.as_raw_nonzero().get()), move |_, status| {
+    let _ = events.try_send(Event::Exited(ExitStatus::from_raw(status)));
   });
+  Ok(pid)
 }
 
-fn supervise_replay(args: &[OsString], output: &Path, socket: &Path, stop: &Receiver<()>) {
+async fn supervise_replay(
+  args: &[OsString],
+  output: &Path,
+  socket: &Path,
+  sender: &Sender<Event>,
+  events: &Receiver<Event>,
+) {
   let mut backoff = REPLAY_BACKOFF;
   loop {
     if let Err(error) = std::fs::create_dir_all(output) {
@@ -411,25 +421,16 @@ fn supervise_replay(args: &[OsString], output: &Path, socket: &Path, stop: &Rece
     }
     let _ = std::fs::remove_file(socket);
     let started = Instant::now();
-    let mut child = match recorder().args(args).spawn() {
-      Ok(child) => child,
+    let pid = match spawn(recorder().args(args), sender) {
+      Ok(pid) => pid,
       Err(error) => {
         eprintln!("Replay: could not run {RECORDER}: {error}");
         return;
       }
     };
-    let status = loop {
-      match stop.recv_timeout(POLL * 5) {
-        Err(RecvTimeoutError::Timeout) => {
-          if let Some(status) = child.try_wait().ok().flatten() {
-            break status;
-          }
-        }
-        _ => {
-          reap(&mut child, Duration::ZERO);
-          return;
-        }
-      }
+    let Ok(Event::Exited(status)) = events.recv().await else {
+      reap(pid, events, Duration::ZERO).await;
+      return;
     };
     if status.success() {
       return;
@@ -438,7 +439,10 @@ fn supervise_replay(args: &[OsString], output: &Path, socket: &Path, stop: &Rece
       backoff = REPLAY_BACKOFF;
     }
     eprintln!("Replay: {RECORDER} {status}, restarting in {backoff:?}");
-    if stop.recv_timeout(backoff) != Err(RecvTimeoutError::Timeout) {
+    if glib::future_with_timeout(backoff, events.recv())
+      .await
+      .is_ok()
+    {
       return;
     }
     backoff = (backoff * 2).min(REPLAY_BACKOFF_LIMIT);
@@ -446,67 +450,63 @@ fn supervise_replay(args: &[OsString], output: &Path, socket: &Path, stop: &Rece
 }
 
 /// Runs `gsr-cli`, returning its trimmed output when it succeeds in time.
-fn gsr_cli(socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-  let mut child = Command::new("gsr-cli")
-    .arg("-ipc")
-    .arg(socket)
-    .args(args)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .ok()?;
-  let Some(status) = wait(&mut child, timeout) else {
-    let _ = child.kill();
-    let _ = child.wait();
-    return None;
-  };
-  let mut output = String::new();
-  child.stdout.take()?.read_to_string(&mut output).ok()?;
-  status.success().then(|| output.trim().to_owned())
+async fn gsr_cli(socket: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+  let mut argv = vec![OsStr::new("gsr-cli"), OsStr::new("-ipc"), socket.as_os_str()];
+  argv.extend(args.iter().map(OsStr::new));
+  let child = gio::Subprocess::newv(
+    &argv,
+    gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+  )
+  .ok()?;
+  match glib::future_with_timeout(timeout, child.communicate_utf8_future(None)).await {
+    Ok(Ok((output, _))) if child.is_successful() => output.map(|output| output.trim().to_owned()),
+    Err(_) => {
+      child.force_exit();
+      None
+    }
+    _ => None,
+  }
 }
 
 /// Accepts a reported non-empty video and copies its URI to the clipboard.
-fn saved_file(path: Option<String>) -> Option<PathBuf> {
+async fn saved_file(path: Option<String>) -> Option<PathBuf> {
   let path = PathBuf::from(path?);
-  if !std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0) {
-    return None;
-  }
-  if let Ok(uri) = glib::filename_to_uri(&path, None)
-    && let Err(error) = crate::process::copy(uri.as_bytes(), &["--type", "text/uri-list"])
-  {
-    eprintln!("Recording: {error}");
-  }
-  Some(path)
+  gio::spawn_blocking(move || {
+    if !std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0) {
+      return None;
+    }
+    if let Ok(uri) = glib::filename_to_uri(&path, None)
+      && let Err(error) = crate::process::copy(uri.as_bytes(), &["--type", "text/uri-list"])
+    {
+      eprintln!("Recording: {error}");
+    }
+    Some(path)
+  })
+  .await
+  .ok()
+  .flatten()
 }
 
-fn exited(child: &mut Child) -> bool {
-  !matches!(child.try_wait(), Ok(None))
-}
-
-fn wait(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+/// Waits `timeout` for the recorder to exit, ignoring repeated stop requests.
+async fn exited(events: &Receiver<Event>, timeout: Duration) -> bool {
   let deadline = Instant::now() + timeout;
   loop {
-    match child.try_wait() {
-      Ok(Some(status)) => return Some(status),
-      Ok(None) if Instant::now() < deadline => thread::sleep(POLL / 2),
-      _ => return None,
+    let wait = deadline.saturating_duration_since(Instant::now());
+    match glib::future_with_timeout(wait, events.recv()).await {
+      Ok(Ok(Event::Stop)) => {}
+      result => return result.is_ok(),
     }
   }
 }
 
 /// Waits `grace` for the recorder to exit, then interrupts it so it can finalize the file, and
 /// kills it if that takes too long.
-fn reap(child: &mut Child, grace: Duration) {
-  if wait(child, grace).is_some() {
-    return;
+async fn reap(pid: Pid, events: &Receiver<Event>, grace: Duration) {
+  for (wait, signal) in [(grace, Signal::INT), (STOP_TIMEOUT, Signal::KILL)] {
+    if exited(events, wait).await {
+      return;
+    }
+    let _ = kill_process(pid, signal);
   }
-  let _ = rustix::process::kill_process(
-    rustix::process::Pid::from_child(child),
-    rustix::process::Signal::INT,
-  );
-  if wait(child, STOP_TIMEOUT).is_none() {
-    let _ = child.kill();
-    let _ = child.wait();
-  }
+  exited(events, STOP_TIMEOUT).await;
 }

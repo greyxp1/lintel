@@ -1251,7 +1251,7 @@ impl Display {
   }
 
   fn fail(&self, error: Box<dyn std::error::Error>) {
-    *self.failed.borrow_mut() = Some(error);
+    self.failed.borrow_mut().get_or_insert(error);
     self.main_loop.quit();
   }
 }
