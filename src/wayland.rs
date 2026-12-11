@@ -363,9 +363,7 @@ impl Desktop {
     if std::mem::take(&mut self.bar_keyboard_focus) {
       self.actions.push(Action::BarFocusLost);
     }
-    if self.target == Some(Layer::Bar) {
-      self.target = None;
-    }
+    self.target = self.target.filter(|&target| target != Layer::Bar);
     self.model.borrow_mut().bar_closed();
   }
 
@@ -391,9 +389,7 @@ impl Desktop {
       self.bar_keyboard_focus = false;
       self.repeated_key = None;
     }
-    if self.target == Some(Layer::Backdrop) {
-      self.target = None;
-    }
+    self.target = self.target.filter(|&target| target != Layer::Backdrop);
   }
 
   /// Covers the output except where the bar takes input, so the bar stays clickable above it.
@@ -449,9 +445,7 @@ impl Desktop {
     }
     self.picker_keyboard_focus = false;
     self.repeated_key = None;
-    if self.target == Some(Layer::Picker) {
-      self.target = None;
-    }
+    self.target = self.target.filter(|&target| target != Layer::Picker);
   }
 
   /// The pointer position relative to the picker card while it is over the card.
