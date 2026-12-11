@@ -462,20 +462,16 @@ impl Desktop {
 
   fn hover_picker(&mut self) {
     let pointer = self.picker_pointer();
-    if self.model.borrow_mut().picker.hover(pointer)
-      && let Some(picker) = &mut self.picker
-    {
-      picker.dirty = true;
+    if self.model.borrow_mut().picker.hover(pointer) {
+      invalidate(&mut self.picker);
     }
   }
 
   fn leave_pointer(&mut self) {
     if self.target == Some(Layer::Bar) {
       let mut model = self.model.borrow_mut();
-      if model.hover_bar(None)
-        && let Some(bar) = &mut self.bar
-      {
-        bar.dirty = true;
+      if model.hover_bar(None) {
+        invalidate(&mut self.bar);
       }
       model.pointer_generation = model.pointer_generation.wrapping_add(1);
       self.actions.push(Action::HideBar(model.pointer_generation));
@@ -1843,10 +1839,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
         if let Some(action) = model.finish_music_drag() {
           state.actions.push(action);
         }
-        if (slider || state.target == Some(Layer::Bar))
-          && let Some(bar) = &mut state.bar
-        {
-          bar.dirty = true;
+        if slider || state.target == Some(Layer::Bar) {
+          invalidate(&mut state.bar);
         }
       }
       Event::AxisSource {
