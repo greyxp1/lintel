@@ -2031,6 +2031,8 @@ impl Model {
     if y >= self.panel_bottom() {
       return None;
     }
+    let pointer = Some((f64::from(x), f64::from(y)));
+    let at = |left, top, width, height| inside(pointer, left, top, width, height);
     if y < HEIGHT {
       if self.recording != Recording::Idle && (RECORDING_X..CLOCK_X).contains(&x) {
         let recording = matches!(self.recording, Recording::Recording { .. });
@@ -2058,7 +2060,6 @@ impl Model {
       };
     }
     if self.panel == Panel::Audio {
-      let pointer = Some((f64::from(x), f64::from(y)));
       if !right && monitor_hit(pointer) {
         return Some(Action::ToggleMonitor);
       }
@@ -2140,27 +2141,12 @@ impl Model {
         return (!self.library_refreshing && !self.playlist_busy && self.sign_in_hit(x, y))
           .then_some(Action::SignIn);
       }
-      if !self.playlist_busy
-        && inside(
-          Some((f64::from(x), f64::from(y))),
-          PLAYER_SIGN_OUT_X,
-          PANEL_Y + TRANSPORT_Y + self.player_shift(),
-          TAB_WIDTH,
-          27,
-        )
-      {
+      let buttons = PANEL_Y + TRANSPORT_Y + self.player_shift();
+      if !self.playlist_busy && at(PLAYER_SIGN_OUT_X, buttons, TAB_WIDTH, 27) {
         self.confirmation = Some(MusicConfirmation::SignOut);
         return None;
       }
-      if self.can_remove_song()
-        && inside(
-          Some((x.into(), y.into())),
-          PLAYER_REMOVE_X,
-          PANEL_Y + TRANSPORT_Y + self.player_shift(),
-          TAB_WIDTH,
-          27,
-        )
-      {
+      if self.can_remove_song() && at(PLAYER_REMOVE_X, buttons, TAB_WIDTH, 27) {
         self.confirmation = self.selected_playlist.as_ref().map(|playlist| {
           MusicConfirmation::Remove(Removal {
             playlist: playlist.id.clone(),
@@ -2208,13 +2194,7 @@ impl Model {
           .find(|(top, bottom, ..)| (*top..*bottom).contains(&y));
         if self.lyrics_scrolled
           && self.lyric_marker().is_some()
-          && inside(
-            Some((x.into(), y.into())),
-            FOLLOW_X,
-            TAB_Y,
-            FOLLOW_WIDTH,
-            MUSIC_TAB_HEIGHT,
-          )
+          && at(FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT)
         {
           self.follow_lyrics_from(self.follow_offset());
         } else if self.track.duration > 0.0
