@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
@@ -564,21 +564,11 @@ impl Call {
 }
 
 fn library_request<T: serde::de::DeserializeOwned>(args: &[&str]) -> MediaResult<T> {
-  let output = Command::new("lintel-ytmusic").args(args).output()?;
-  if !output.status.success() {
-    let details = String::from_utf8_lossy(&output.stderr);
-    return Err(
-      details
-        .trim()
-        .lines()
-        .last()
-        .filter(|line| !line.is_empty())
-        .unwrap_or("YouTube Music request failed.")
-        .to_owned()
-        .into(),
-    );
-  }
-  Ok(serde_json::from_slice(&output.stdout)?)
+  Ok(serde_json::from_slice(&library(args)?)?)
+}
+
+fn library(args: &[&str]) -> Result<Vec<u8>, String> {
+  crate::process::run("lintel-ytmusic", args, None)
 }
 
 pub enum Library {
@@ -609,21 +599,8 @@ pub fn playlists() -> MediaResult<Library> {
   }
 }
 
-fn library_stdout(output: Output) -> MediaResult<Vec<u8>> {
-  if output.status.success() {
-    Ok(output.stdout)
-  } else {
-    Err(
-      String::from_utf8_lossy(&output.stderr)
-        .trim()
-        .to_owned()
-        .into(),
-    )
-  }
-}
-
 pub fn logout() -> MediaResult<()> {
-  library_stdout(Command::new("lintel-ytmusic").arg("logout").output()?)?;
+  library(&["logout"])?;
   Ok(())
 }
 
@@ -639,7 +616,7 @@ pub fn sign_in(window_closed: impl FnOnce()) -> MediaResult<Library> {
   if matches!(read, Ok(1)) && first[0] == b'\n' {
     window_closed();
   }
-  let mut stdout = library_stdout(child.wait_with_output()?)?;
+  let mut stdout = crate::process::stdout("lintel-ytmusic", child.wait_with_output()?)?;
   if read? == 1 && first[0] != b'\n' {
     stdout.insert(0, first[0]);
   }
@@ -832,10 +809,7 @@ pub fn remove_song(
   queue: Arc<Vec<String>>,
   song: &str,
 ) -> MediaResult<Playlist> {
-  let output = Command::new("lintel-ytmusic")
-    .args(["remove", previous.id.as_str(), song])
-    .output()?;
-  let stdout = library_stdout(output)?;
+  let stdout = library(&["remove", &previous.id, song])?;
   let (playlist, songs) = serde_json::from_slice::<PlaylistReply>(&stdout)?.into_playlist();
   // The remote edit has already succeeded even if the local queue changed.
   if let Err(error) = sync_playlist_queue(socket, &previous, &playlist, &queue, songs) {

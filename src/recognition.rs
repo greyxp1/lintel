@@ -237,9 +237,7 @@ fn lookup(signature: &Signature) -> Result<Option<Match>, String> {
     "--",
     &url,
   ]);
-  let output = crate::process::output(command, Some(body.to_string().as_bytes()))
-    .map_err(|error| format!("Could not run curl: {error}"))?;
-  let response = crate::process::stdout("curl", output)?;
+  let response = crate::process::output(command, Some(body.to_string().as_bytes()))?;
   let response: Response =
     serde_json::from_slice(&response).map_err(|_| "Shazam sent an unexpected response")?;
   Ok(response.track.map(|track| Match {

@@ -5,7 +5,6 @@ pub mod vault;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::process::Command as Process;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -617,19 +616,6 @@ fn field_score(token: &str, text: &str, fuzzy: bool) -> Option<i32> {
   None
 }
 
-fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
-  let mut command = Process::new(program);
-  command.args(args);
-  output(command, input)
-}
-
-fn output(command: Process, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
-  let program = command.get_program().to_string_lossy().into_owned();
-  let output = crate::process::output(command, input)
-    .map_err(|error| format!("Could not run {program}: {error}"))?;
-  crate::process::stdout(&program, output)
-}
-
 pub struct Controller {
   model: Rc<RefCell<Model>>,
   refresh: Rc<dyn Fn()>,
@@ -820,7 +806,7 @@ impl Controller {
     let session = self.model.borrow().picker.session;
     let controller = self.clone();
     background(
-      || run("wl-paste", &["--no-newline", "--type", "text"], None),
+      || crate::process::run("wl-paste", &["--no-newline", "--type", "text"], None),
       move |result| {
         let Ok(text) = result else {
           return;

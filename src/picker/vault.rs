@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::{Haystack, output, run};
+use super::Haystack;
 use crate::media::{Art, decode_art};
 use crate::pinentry::{Prompt, Socket};
-use crate::process::copy;
+use crate::process::{copy, output, run};
 
 // Typing starts once the compositor confirms the unmap, or after this if it never does.
 const UNMAP_TIMEOUT: Duration = Duration::from_millis(500);

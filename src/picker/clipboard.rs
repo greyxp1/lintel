@@ -1,6 +1,6 @@
-use super::{Haystack, run};
+use super::Haystack;
 use crate::media::{Art, thumbnail_art};
-use crate::process::copy;
+use crate::process::{copy, run};
 
 pub struct Clip {
   pub id: u64,

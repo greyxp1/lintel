@@ -1,8 +1,16 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-pub fn output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
-  let mut child = command
+pub fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+  let mut command = Command::new(program);
+  command.args(args);
+  output(command, input)
+}
+
+/// Runs `command` with `input` on its stdin, returning its stdout or the last line of its stderr.
+pub fn output(mut command: Command, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+  let program = command.get_program().to_string_lossy().into_owned();
+  let output = command
     .stdin(if input.is_some() {
       Stdio::piped()
     } else {
@@ -10,17 +18,21 @@ pub fn output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> 
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .spawn()?;
-  std::thread::scope(|scope| {
-    if let Some(input) = input
-      && let Some(mut stdin) = child.stdin.take()
-    {
-      scope.spawn(move || {
-        let _ = stdin.write_all(input);
-      });
-    }
-    child.wait_with_output()
-  })
+    .spawn()
+    .and_then(|mut child| {
+      std::thread::scope(|scope| {
+        if let Some(input) = input
+          && let Some(mut stdin) = child.stdin.take()
+        {
+          scope.spawn(move || {
+            let _ = stdin.write_all(input);
+          });
+        }
+        child.wait_with_output()
+      })
+    })
+    .map_err(|error| format!("Could not run {program}: {error}"))?;
+  stdout(&program, output)
 }
 
 pub fn stdout(program: &str, output: Output) -> Result<Vec<u8>, String> {
