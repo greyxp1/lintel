@@ -38,11 +38,7 @@ class ExpiredSession(Exception):
     pass
 
 
-class SignInError(Exception):
-    pass
-
-
-class PlaylistEditError(Exception):
+class UserError(Exception):
     pass
 
 
@@ -102,9 +98,9 @@ def browser_session(browser, on_closed):
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as error:
-            raise SignInError("YouTube Music sign-in timed out.") from error
+            raise UserError("YouTube Music sign-in timed out.") from error
         except subprocess.CalledProcessError as error:
-            raise SignInError("The sign-in browser closed unexpectedly.") from error
+            raise UserError("The sign-in browser closed unexpectedly.") from error
         on_closed()
         return read_browser_session(command, environment)
 
@@ -134,7 +130,7 @@ def read_browser_session(command, environment):
             try:
                 return wait_for_session(connection, process)
             except (EOFError, TimeoutError) as error:
-                raise SignInError("Could not load the YouTube Music session. Try signing in again.") from error
+                raise UserError("Could not load the YouTube Music session. Try signing in again.") from error
             finally:
                 if process.poll() is None:
                     try:
@@ -311,7 +307,7 @@ def remove_song(yt, playlist_id, video_id):
         return cached
     fresh = fetch_playlist(yt, playlist_id)
     if not remove_entry(yt, playlist_id, video_id, fresh):
-        raise PlaylistEditError("The track is missing or this playlist isn’t editable.")
+        raise UserError("The track is missing or this playlist isn’t editable.")
     save_cache(path, fresh)
     return fresh
 
@@ -578,7 +574,7 @@ def handle(yt, args):
     result = yt.add_playlist_items(args.playlist_id, [args.video_id])
     status = result.get("status") if isinstance(result, dict) else result
     if status != "STATUS_SUCCEEDED":
-        raise PlaylistEditError("YouTube Music rejected the playlist change.")
+        raise UserError("YouTube Music rejected the playlist change.")
     try:
         cache_file(CACHE, args.playlist_id).unlink(missing_ok=True)
     except OSError:
@@ -699,7 +695,7 @@ def main():
                 if lyric_path is not None:
                     keep_lyrics(lyric_path, result)
                 print(json.dumps(result, ensure_ascii=False))
-    except (SignInError, PlaylistEditError) as error:
+    except UserError as error:
         print(error, file=sys.stderr)
         return 1
     except ExpiredSession:
