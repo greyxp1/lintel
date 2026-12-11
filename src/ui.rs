@@ -194,6 +194,14 @@ impl Countdown {
 }
 
 impl Notice {
+  pub fn new(summary: &str, body: impl Into<String>) -> Self {
+    Self {
+      summary: summary.into(),
+      body: body.into(),
+      ..Self::default()
+    }
+  }
+
   fn activate(&self) -> Option<Action> {
     (self.live && self.actions.iter().any(|(key, _)| key == "default"))
       .then(|| Action::Invoke(self.id, "default".into()))

@@ -61,7 +61,7 @@ pub fn identify(display: &Rc<Display>, services: &Rc<Services>) {
               ("default".into(), "Search".into()),
               ("open".into(), "Search".into()),
             ],
-            ..notice(&found.title, &found.artist)
+            ..Notice::new(&found.title, &found.artist)
           };
           let display = display.clone();
           services.notify_local(KEY.into(), notice, Some(DEFAULT_TIMEOUT * 2), move |_| {
@@ -69,8 +69,8 @@ pub fn identify(display: &Rc<Display>, services: &Rc<Services>) {
           });
           return;
         }
-        Ok((None, _)) => notice("No song recognized", ""),
-        Err(error) => notice("Song recognition failed", &error),
+        Ok((None, _)) => Notice::new("No song recognized", ""),
+        Err(error) => Notice::new("Song recognition failed", &error),
       };
       services.notify_local(KEY.into(), notice, Some(DEFAULT_TIMEOUT), |_| {});
     },
@@ -101,14 +101,6 @@ fn search(display: &Rc<Display>, found: &Match) {
     }
   }
   crate::search_music(query, display);
-}
-
-fn notice(summary: &str, body: &str) -> Notice {
-  Notice {
-    summary: summary.into(),
-    body: body.into(),
-    ..Notice::default()
-  }
 }
 
 /// Kills the capture process when recognition ends.

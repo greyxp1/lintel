@@ -1199,11 +1199,7 @@ impl Controller {
   fn notify(&self, summary: &str, body: String) {
     self.services.notify_local(
       "picker".into(),
-      Notice {
-        summary: summary.into(),
-        body,
-        ..Notice::default()
-      },
+      Notice::new(summary, body),
       Some(DEFAULT_TIMEOUT),
       |_| {},
     );

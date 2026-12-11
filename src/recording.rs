@@ -354,11 +354,7 @@ impl Recorder {
     }
     self.services.notify_local(
       "recording".into(),
-      Notice {
-        summary: summary.into(),
-        body,
-        ..Notice::default()
-      },
+      Notice::new(summary, body),
       Some(timeout),
       |_| {},
     );
