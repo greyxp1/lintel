@@ -2909,8 +2909,6 @@ fn dismissal(cr: &Context, x: i32, y: i32, hovered: bool) -> cairo::Result<()> {
       ERROR,
       0.20,
     )?;
-  }
-  if hovered {
     color(cr, ERROR, 1.0);
   } else {
     color(cr, DIM, 0.75);
@@ -2985,16 +2983,10 @@ fn paint_timeline(cr: &Context, model: &Model) -> cairo::Result<()> {
 
 fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   let track = &model.track;
+  let top = PANEL_Y + TRANSPORT_Y + model.player_shift();
   for index in 0..3 {
     let x = TRANSPORT_X + index * BUTTON_WIDTH;
-    if track.has_track()
-      && model.hovering(
-        x,
-        PANEL_Y + TRANSPORT_Y + model.player_shift(),
-        BUTTON_WIDTH,
-        29,
-      )
-    {
+    if track.has_track() && model.hovering(x, top, BUTTON_WIDTH, 29) {
       fill_round(
         cr,
         (x + 2, 6, BUTTON_WIDTH - 4, 28),
@@ -3022,14 +3014,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
     }
     cr.fill()?;
   }
-  if model.can_remove_song()
-    && model.hovering(
-      PLAYER_REMOVE_X,
-      PANEL_Y + TRANSPORT_Y + model.player_shift(),
-      TAB_WIDTH,
-      27,
-    )
-  {
+  if model.can_remove_song() && model.hovering(PLAYER_REMOVE_X, top, TAB_WIDTH, 27) {
     fill_round(cr, (PLAYER_REMOVE_X, 5, TAB_WIDTH, 27), 6.0, ERROR, 0.20)?;
   }
   let trash = f64::from(PLAYER_REMOVE_X + TAB_WIDTH / 2);
@@ -3053,14 +3038,7 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   cr.line_to(trash + 4.5, 18.0);
   cr.stroke()?;
 
-  if !model.playlist_busy
-    && model.hovering(
-      PLAYER_SIGN_OUT_X,
-      PANEL_Y + TRANSPORT_Y + model.player_shift(),
-      TAB_WIDTH,
-      27,
-    )
-  {
+  if !model.playlist_busy && model.hovering(PLAYER_SIGN_OUT_X, top, TAB_WIDTH, 27) {
     fill_round(
       cr,
       (PLAYER_SIGN_OUT_X, 5, TAB_WIDTH, 27),
