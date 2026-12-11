@@ -474,13 +474,11 @@ impl Picker {
 
   /// Updates hover from a pointer position relative to the card.
   pub fn hover(&mut self, pointer: Option<(f64, f64)>) -> bool {
-    let Some(view) = &self.view else {
-      return false;
-    };
-    let hover = pointer.and_then(|(x, y)| paint::row_at(view, self.scale, x, y));
+    let scale = self.scale;
     let Some(view) = &mut self.view else {
       return false;
     };
+    let hover = pointer.and_then(|(x, y)| paint::row_at(view, scale, x, y));
     std::mem::replace(&mut view.hover, hover) != hover
   }
 
