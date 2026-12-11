@@ -5518,34 +5518,68 @@ impl BarRegion {
   }
 }
 
+/// The bar outline's height, wide mode, colour, opacity bits and scale bits.
+type BackgroundKey = (i32, bool, u32, u64, u64);
+
+thread_local! {
+  /// The shadowed outline is most of a full bar paint, so it is reused until its look changes.
+  static BAR_BACKGROUND: RefCell<Option<(BackgroundKey, ImageSurface)>> = RefCell::default();
+}
+
+/// Paints onto a cleared, untranslated bar surface.
 fn paint_bar_background(cr: &Context, model: &Model) -> cairo::Result<()> {
-  let width = f64::from(WIDTH);
-  bar_outline(cr, model.bar_height(), model.wide_panel());
-  let outline = cr.copy_path()?;
-  cr.save()?;
-  cr.rectangle(
-    0.0,
-    0.0,
-    width,
-    f64::from(model.bar_height() + SHADOW_DEPTH),
+  let height = model.bar_height();
+  let scale = cr.matrix().xx();
+  let key = (
+    height,
+    model.wide_panel(),
+    model.bar_background(),
+    model.opacity.to_bits(),
+    scale.to_bits(),
   );
-  cr.set_fill_rule(cairo::FillRule::EvenOdd);
-  cr.clip();
-  for (stroke, alpha) in [(14.0, 0.025), (10.0, 0.035), (6.0, 0.06), (3.0, 0.11)] {
+  let image = BAR_BACKGROUND.with_borrow_mut(|cache| {
+    if let Some((cached, image)) = cache
+      && *cached == key
+    {
+      return Ok::<_, cairo::Error>(image.clone());
+    }
+    let pixels = |size: i32| (f64::from(size) * scale).ceil() as i32;
+    let image = ImageSurface::create(
+      cairo::Format::ARgb32,
+      pixels(WIDTH),
+      pixels(height + SHADOW_DEPTH),
+    )?;
+    let cr = Context::new(&image)?;
+    cr.scale(scale, scale);
+    bar_outline(&cr, height, key.1);
+    let outline = cr.copy_path()?;
+    cr.save()?;
+    cr.rectangle(0.0, 0.0, f64::from(WIDTH), f64::from(height + SHADOW_DEPTH));
+    cr.set_fill_rule(cairo::FillRule::EvenOdd);
+    cr.clip();
+    for (stroke, alpha) in [(14.0, 0.025), (10.0, 0.035), (6.0, 0.06), (3.0, 0.11)] {
+      cr.append_path(&outline);
+      cr.set_line_width(stroke);
+      // Fade into the top edge, where the shoulder meets the surface boundary.
+      let fade = cairo::LinearGradient::new(0.0, 0.0, 0.0, 18.0);
+      fade.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
+      fade.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, alpha);
+      cr.set_source(&fade)?;
+      cr.stroke()?;
+    }
+    cr.restore()?;
     cr.append_path(&outline);
-    cr.set_line_width(stroke);
-    // Fade into the top edge, where the shoulder meets the surface boundary.
-    let fade = cairo::LinearGradient::new(0.0, 0.0, 0.0, 18.0);
-    fade.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
-    fade.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, alpha);
-    cr.set_source(&fade)?;
-    cr.stroke()?;
-  }
-  cr.restore()?;
-  cr.append_path(&outline);
-  color(cr, model.bar_background(), model.opacity);
-  cr.fill()?;
-  Ok(())
+    color(&cr, key.2, model.opacity);
+    cr.fill()?;
+    drop(cr);
+    *cache = Some((key, image.clone()));
+    Ok(image)
+  })?;
+  cr.save()?;
+  cr.scale(1.0 / scale, 1.0 / scale);
+  cr.set_source_surface(&image, 0.0, 0.0)?;
+  cr.paint()?;
+  cr.restore()
 }
 
 fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
