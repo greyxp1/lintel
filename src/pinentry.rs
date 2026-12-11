@@ -317,13 +317,9 @@ fn store() -> io::Result<PathBuf> {
 }
 
 fn encode_pin_file(bytes: &[u8]) -> Vec<u8> {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut encoded = Vec::with_capacity(bytes.len() * 2 + 1);
-  for &byte in bytes {
-    encoded.extend_from_slice(&[HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]);
-  }
-  encoded.push(b'\n');
-  encoded
+  let mut encoded: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+  encoded.push('\n');
+  encoded.into_bytes()
 }
 
 fn decode_pin_file(bytes: &[u8]) -> Option<Vec<u8>> {
