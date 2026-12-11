@@ -15,6 +15,7 @@ import time
 import traceback
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from functools import cache, partial
 from http.client import HTTPException
 from io import StringIO
 from pathlib import Path
@@ -50,14 +51,27 @@ def signed_in():
     return SESSION.is_file() or (CLIENT.is_file() and OAUTH.is_file())
 
 
+@cache
+def http_session():
+    import requests
+
+    session = requests.Session()
+    # ytmusicapi only adds its timeout to sessions it creates.
+    session.request = partial(session.request, timeout=30)
+    return session
+
+
 def connect_library():
     from ytmusicapi import OAuthCredentials, YTMusic
 
+    # Helpers reuse connections, but cookies from earlier requests could belong to another account.
+    http = http_session()
+    http.cookies.clear()
     if SESSION.is_file():
-        return YTMusic(str(SESSION))
+        return YTMusic(str(SESSION), requests_session=http)
     data = json.loads(CLIENT.read_text())
     client = OAuthCredentials(data["client_id"], data["client_secret"])
-    return YTMusic(str(OAUTH), oauth_credentials=client)
+    return YTMusic(str(OAUTH), oauth_credentials=client, requests_session=http)
 
 
 class Browser:
