@@ -78,9 +78,23 @@ enum Damage {
 
 impl Damage {
   fn add(&mut self, region: ui::BarRegion) {
+    use ui::BarRegion::{LyricRow, Lyrics};
     match self {
       Self::Clean => *self = Self::Partial([Some(region), None, None]),
-      Self::Partial(regions) if !regions.contains(&Some(region)) => {
+      Self::Partial(regions) => {
+        // Lyrics repaints every lyric row.
+        if regions.contains(&Some(region))
+          || matches!(region, LyricRow(_)) && regions.contains(&Some(Lyrics))
+        {
+          return;
+        }
+        if region == Lyrics {
+          for slot in regions.iter_mut() {
+            if matches!(slot, Some(LyricRow(_))) {
+              *slot = None;
+            }
+          }
+        }
         if let Some(slot) = regions.iter_mut().find(|slot| slot.is_none()) {
           *slot = Some(region);
         } else {

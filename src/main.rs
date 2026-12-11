@@ -958,7 +958,7 @@ fn music_clock_tick(
       desktop.repaint_bar(ui::BarRegion::Timeline);
     }
     if lyrics_changed {
-      desktop.repaint_bar(ui::BarRegion::Lyrics);
+      desktop.repaint_bar(ui::LyricMarker::region(lyric, last_lyric));
     }
     drop(desktop);
     display.draw(false);

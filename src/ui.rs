@@ -270,6 +270,21 @@ pub struct LyricMarker {
   singing: bool,
 }
 
+impl LyricMarker {
+  /// The lyrics region showing the change from `previous`, which only the current row shows
+  /// until the lyrics move.
+  pub fn region(current: Option<Self>, previous: Option<Self>) -> BarRegion {
+    match (current, previous) {
+      (Some(current), Some(previous))
+        if current.row == previous.row && current.scroll_progress == previous.scroll_progress =>
+      {
+        BarRegion::LyricRow(current.row)
+      }
+      _ => BarRegion::Lyrics,
+    }
+  }
+}
+
 #[derive(Clone, Copy)]
 enum LyricRow {
   Break { start: f64, end: f64 },
@@ -5517,6 +5532,8 @@ pub enum BarRegion {
   Header,
   Timeline,
   Lyrics,
+  /// One painted lyric row, while the lyrics around it stay where they were painted.
+  LyricRow(usize),
   Search,
   MusicTitle,
   MusicList,
@@ -5541,6 +5558,19 @@ impl BarRegion {
         WIDTH - 2 * MUSIC_LEFT,
         LYRICS_BOTTOM - LYRICS_TOP,
       ),
+      Self::LyricRow(row) => {
+        let (x, y, w, h) = Self::Lyrics.bounds(model);
+        model
+          .lyric_hits
+          .borrow()
+          .iter()
+          .find(|hit| hit.3 == row)
+          .map_or((x, y, w, h), |&(top, bottom, ..)| {
+            // Leaves room for glyphs rising above their row.
+            let top = (top - 10).max(y);
+            (x, top, w, bottom - top)
+          })
+      }
       Self::MusicTitle => player_title_bounds(model),
       Self::MusicList => (
         MUSIC_LEFT - 4,
@@ -5568,7 +5598,7 @@ impl BarRegion {
     cr.set_operator(Operator::Over);
     match self {
       Self::Timeline => paint_timeline(cr, model),
-      Self::Lyrics => paint_lyrics(cr, model),
+      Self::Lyrics | Self::LyricRow(_) => paint_lyrics(cr, model),
       Self::MusicTitle => player_title(cr, model),
       Self::MusicList => paint_music_library(cr, model),
       Self::Search => {
