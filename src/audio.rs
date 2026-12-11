@@ -151,6 +151,17 @@ pub fn streams(player: u32, graph: Option<&[Value]>) -> Vec<Stream> {
   streams
 }
 
+/// Whether a `pactl subscribe` line can change what the audio panel shows, skipping the client
+/// events that every `pactl` call, including Lintel's own, produces.
+pub fn mixer_event(line: &str) -> bool {
+  line.split_whitespace().any(|word| {
+    matches!(
+      word,
+      "sink" | "source" | "sink-input" | "source-output" | "server" | "card"
+    )
+  })
+}
+
 pub fn set_stream(id: StreamId, value: Option<u8>, muted: bool) -> io::Result<()> {
   let kind = if id.recording {
     "source-output"
@@ -455,8 +466,8 @@ struct MusicLink {
 pub struct AudioHelper(Child);
 
 impl AudioHelper {
-  fn spawn(mut command: Command) -> io::Result<Self> {
-    command.stdin(Stdio::null()).stdout(Stdio::null());
+  fn spawn(mut command: Command, stdout: Stdio) -> io::Result<Self> {
+    command.stdin(Stdio::null()).stdout(stdout);
     let parent = std::process::id() as libc::pid_t;
     // Release the PipeWire streams and links even if the shell crashes.
     unsafe {
@@ -483,7 +494,17 @@ impl AudioHelper {
       "--playback-props",
       "{ application.id = lintel-mic-monitor }",
     ]);
-    Self::spawn(command)
+    Self::spawn(command, Stdio::null())
+  }
+
+  /// Runs `pactl subscribe`, whose output lines end when it exits.
+  pub fn subscribe() -> io::Result<(Self, gio::DataInputStream)> {
+    let mut command = Command::new("pactl");
+    command.arg("subscribe");
+    let mut helper = Self::spawn(command, Stdio::piped())?;
+    let stdout = helper.0.stdout.take().expect("piped stdout");
+    let stream = gio::UnixInputStream::take_fd(stdout.into());
+    Ok((helper, gio::DataInputStream::new(&stream)))
   }
 
   pub fn exited(&mut self) -> bool {
@@ -513,7 +534,7 @@ impl MusicLink {
     ]);
     Ok(Self {
       ports,
-      helper: AudioHelper::spawn(command)?,
+      helper: AudioHelper::spawn(command, Stdio::null())?,
     })
   }
 }

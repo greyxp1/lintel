@@ -21,6 +21,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -969,19 +970,73 @@ fn music_clock_tick(
   });
 }
 
+const AUDIO_SETTLE: Duration = Duration::from_millis(150);
+
+/// Refreshes the audio panel now and after mixer events until it closes.
 fn watch_audio(display: &Rc<Display>) {
+  use gio::prelude::DataInputStreamExtManual;
   refresh_audio(display);
-  if std::mem::replace(&mut display.model.borrow_mut().audio_watching, true) {
+  if display.model.borrow().audio_events.is_some() {
     return;
   }
-  let display = display.clone();
-  glib::timeout_add_local(Duration::from_secs(1), move || {
-    if display.model.borrow().panel != Panel::Audio {
-      display.model.borrow_mut().audio_watching = false;
-      return ControlFlow::Break;
+  // Retries repeat each second, so a failure is logged again only after a subscriber started.
+  static FAILING: AtomicBool = AtomicBool::new(false);
+  let (helper, lines) = match audio::AudioHelper::subscribe() {
+    Ok(subscription) => {
+      FAILING.store(false, Ordering::Relaxed);
+      subscription
     }
-    refresh_audio(&display);
-    ControlFlow::Continue
+    Err(error) => {
+      if !FAILING.swap(true, Ordering::Relaxed) {
+        eprintln!("Audio: pactl subscribe: {error}");
+      }
+      return rewatch_audio(display.clone());
+    }
+  };
+  let pid = helper.pid();
+  display.model.borrow_mut().audio_events = Some(helper);
+  let display = display.clone();
+  MainContext::default().spawn_local(async move {
+    let last_event = Rc::new(Cell::new(None));
+    while let Ok(Some(line)) = lines.read_line_utf8_future(glib::Priority::DEFAULT).await {
+      if audio::mixer_event(&line) && last_event.replace(Some(Instant::now())).is_none() {
+        settle_audio(display.clone(), last_event.clone(), AUDIO_SETTLE);
+      }
+    }
+    let mut state = display.model.borrow_mut();
+    if state.audio_events.as_ref().map(audio::AudioHelper::pid) == Some(pid) {
+      state.audio_events = None;
+      drop(state);
+      rewatch_audio(display);
+    }
+  });
+}
+
+/// Restarts a failed subscriber, refreshing each second meanwhile.
+fn rewatch_audio(display: Rc<Display>) {
+  glib::timeout_add_local_once(Duration::from_secs(1), move || {
+    if display.model.borrow().panel == Panel::Audio {
+      watch_audio(&display);
+    }
+  });
+}
+
+/// Refreshes once mixer events and volume writes have been quiet for `AUDIO_SETTLE`, so a burst
+/// such as a slider drag or a device appearing costs one refresh.
+fn settle_audio(display: Rc<Display>, last_event: Rc<Cell<Option<Instant>>>, wait: Duration) {
+  glib::timeout_add_local_once(wait, move || {
+    let wait = if display.model.borrow().audio_setting {
+      AUDIO_SETTLE
+    } else {
+      AUDIO_SETTLE.saturating_sub(last_event.get().map_or(AUDIO_SETTLE, |last| last.elapsed()))
+    };
+    if !wait.is_zero() {
+      return settle_audio(display, last_event, wait);
+    }
+    last_event.set(None);
+    if display.model.borrow().panel == Panel::Audio {
+      refresh_audio(&display);
+    }
   });
 }
 

@@ -9,7 +9,7 @@ use pango::Alignment::{Center, Left, Right};
 use pango::Weight::{Bold, Medium, Normal, Semibold};
 use pango::{Alignment, EllipsizeMode, FontDescription, SCALE, Weight};
 
-use crate::audio::{Device, MusicChannel, Stream, StreamId, Volume};
+use crate::audio::{AudioHelper, Device, MusicChannel, Stream, StreamId, Volume};
 use crate::media::{Art, Bookmark, LyricLine, Lyrics, Playlist, QueueSong, Song, Track};
 use crate::recording::State as Recording;
 use crate::scroll::{Delta, Scroll};
@@ -579,7 +579,8 @@ pub struct Model {
   pub streams: Vec<Stream>,
   icons: HashMap<String, Option<ImageSurface>>,
   pub slider_preview: Option<(Slider, u8)>,
-  pub audio_watching: bool,
+  /// The mixer event subscriber, kept while the audio panel is open.
+  pub audio_events: Option<AudioHelper>,
   pub music_mix: bool,
   pub music_levels: [Option<(u64, Volume)>; 2],
   pub audio_requests: VecDeque<AudioChange>,
@@ -893,6 +894,9 @@ impl Model {
         })
     {
       self.history_tab = section;
+    }
+    if panel != Panel::Audio {
+      self.audio_events = None;
     }
     self.panel = panel;
     self.title_scroll.set(None);
