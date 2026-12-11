@@ -867,7 +867,7 @@ pub fn remove_song(
   queue: Arc<Vec<String>>,
   song: &str,
 ) -> MediaResult<Playlist> {
-  let stdout = library(&["remove", &previous.id, song])?;
+  let stdout = library(&["remove", "--", &previous.id, song])?;
   let (playlist, songs) = serde_json::from_slice::<PlaylistReply>(&stdout)?.into_playlist();
   // The remote edit has already succeeded even if the local queue changed.
   if let Err(error) = sync_playlist_queue(socket, &previous, &playlist, &queue, songs) {
@@ -877,11 +877,11 @@ pub fn remove_song(
 }
 
 pub fn add_song(playlist: &str, song: &str) -> MediaResult<()> {
-  library_request(&["add", playlist, song])
+  library_request(&["add", "--", playlist, song])
 }
 
 pub fn search(query: &str) -> MediaResult<Vec<Song>> {
-  library_request(&["search", query])
+  library_request(&["search", "--", query])
 }
 
 #[derive(Default, Deserialize)]
@@ -911,10 +911,11 @@ pub struct LyricWord {
 pub fn lyrics(id: &str, title: &str, artist: &str, duration: f64) -> MediaResult<Option<Lyrics>> {
   let mut result: Option<Lyrics> = library_request(&[
     "lyrics",
-    id,
     &format!("--title={title}"),
     &format!("--artist={artist}"),
     &format!("--duration={duration}"),
+    "--",
+    id,
   ])?;
   if let Some(lyrics) = &mut result
     && lyrics.lines.iter().all(|line| line.start.is_some())
