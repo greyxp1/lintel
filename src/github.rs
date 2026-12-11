@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::process::Output;
 use std::rc::Rc;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use std::{fs, thread};
 
 use gio::glib;
 use serde::{Deserialize, Serialize};
@@ -72,11 +73,13 @@ fn poll(send: &async_channel::Sender<Event>) {
   // sent again.
   let mut shown = HashMap::<String, (String, bool)>::new();
   let mut hydrated = false;
+  let mut token = None;
   let mut poll_delay = inbox::poll_delay("GitHub notifications", Duration::from_secs(MIN_INTERVAL));
   loop {
     // The first request is unconditional so a restart hydrates the inbox.
     let cached = state.as_ref().filter(|_| hydrated);
     let delay = match fetch(
+      &mut token,
       cached.and_then(|state| state.last_modified.as_deref()),
       cached.and_then(|state| state.etag.as_deref()),
     ) {
@@ -202,8 +205,31 @@ struct Response {
 
 /// Fetches the newest unread threads, which are `None` when unmodified. Only one page is mirrored
 /// so a large inbox cannot flood the history.
-fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
-  let mut args = vec!["api", "--include"];
+fn fetch(
+  token: &mut Option<(Option<SystemTime>, String)>,
+  since: Option<&str>,
+  etag: Option<&str>,
+) -> Result<Response, String> {
+  // `gh auth` rewrites hosts.yml when it logs in, out or switches accounts.
+  let config = std::env::var_os("GH_CONFIG_DIR")
+    .map_or_else(|| glib::user_config_dir().join("gh"), PathBuf::from);
+  let changed = fs::metadata(config.join("hosts.yml"))
+    .and_then(|file| file.modified())
+    .ok();
+  if token.as_ref().is_none_or(|(at, _)| *at != changed) {
+    let output = crate::process::stdout("gh", gh(&["auth", "token"])?)?;
+    *token = Some((changed, String::from_utf8_lossy(&output).trim().to_owned()));
+  }
+  // curl avoids gh's startup cost each poll, and reads the token from stdin to keep it off the
+  // command line.
+  let mut args = vec![
+    "--silent",
+    "--show-error",
+    "--include",
+    "--suppress-connect-headers",
+    "-H",
+    "@-",
+  ];
   let since_header;
   if let Some(since) = since {
     since_header = format!("If-Modified-Since: {since}");
@@ -215,8 +241,12 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
     args.extend(["-H", &etag_header]);
   }
   // Read threads are skipped because the API cannot tell them apart from done ones.
-  args.push("/notifications?per_page=50");
-  let output = gh(&args)?;
+  args.push("https://api.github.com/notifications?per_page=50");
+  let input = format!(
+    "Authorization: Bearer {}\n",
+    token.as_ref().map_or("", |(_, token)| token)
+  );
+  let output = inbox::run("curl", &args, &[], Some(input.as_bytes()))?;
   let text = String::from_utf8_lossy(&output.stdout);
   let mut lines = text.split_inclusive('\n');
   let first = lines.next().unwrap_or_default();
@@ -224,15 +254,6 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
     .split_whitespace()
     .nth(1)
     .and_then(|code| code.parse::<u16>().ok());
-  let error = || {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stderr
-      .lines()
-      .next()
-      .unwrap_or("gh api failed")
-      .trim()
-      .to_owned()
-  };
   let mut headers = HashMap::new();
   let mut offset = first.len();
   for line in lines {
@@ -245,8 +266,24 @@ fn fetch(since: Option<&str>, etag: Option<&str>) -> Result<Response, String> {
       headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
   }
+  let error = || {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(line) = stderr.lines().next() {
+      return line.trim().to_owned();
+    }
+    let body: Option<serde_json::Value> = serde_json::from_str(&text[offset..]).ok();
+    match body.as_ref().and_then(|body| body["message"].as_str()) {
+      Some(message) => format!("{}: {message}", first.trim()),
+      None => first.trim().to_owned(),
+    }
+  };
   let threads = match status {
     Some(304) => None,
+    Some(401) => {
+      // Another `gh auth login` may have replaced the token.
+      *token = None;
+      return Err(error());
+    }
     Some(200) => Some(
       serde_json::from_str(&text[offset..])
         .map_err(|error| format!("invalid response: {error}"))?,
