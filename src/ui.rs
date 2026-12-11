@@ -1421,9 +1421,11 @@ impl Model {
     self.week_scroll.step(now, f64::from(WEEK_MAX_SCROLL)) || list
   }
 
-  /// The bar region list scrolling repaints, or `None` for the whole bar.
+  /// The bar region scrolling repaints, or `None` for the whole bar.
   pub fn scroll_region(&self) -> Option<BarRegion> {
-    if self.panel != Panel::Music {
+    if self.week_view() {
+      Some(BarRegion::Week)
+    } else if self.panel != Panel::Music {
       None
     } else if self.lyrics_view() {
       Some(BarRegion::Lyrics)
@@ -5191,6 +5193,8 @@ pub enum BarRegion {
   MusicRow,
   /// The popup countdown rings, over the cards from the last full popup paint.
   Countdown,
+  /// The week timeline with its hour labels, which fade in above it.
+  Week,
 }
 
 impl BarRegion {
@@ -5242,6 +5246,12 @@ impl BarRegion {
       }
       Self::Search => (left - 3, LIST_Y, PLAYER_X - left - 5, 30),
       Self::Countdown => (0, 0, POPUP_WIDTH, model.popup_height().unwrap_or(0)),
+      Self::Week => (
+        WEEK_LEFT,
+        model.week_grid_top() - 2 * WEEK_LABEL_FADE,
+        WEEK_GUTTER + 7 * WEEK_COLUMN,
+        WEEK_VIEW_HEIGHT + 2 * WEEK_LABEL_FADE,
+      ),
     }
   }
 
@@ -5264,6 +5274,7 @@ impl BarRegion {
       Self::MusicTitle => player_title(cr, model),
       Self::MusicList | Self::MusicRow => paint_music_library(cr, model),
       Self::Search => paint_search_field(cr, model),
+      Self::Week => paint_week(cr, model),
       Self::Header | Self::Countdown => unreachable!(),
     }
   }
