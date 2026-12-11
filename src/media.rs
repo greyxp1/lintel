@@ -328,12 +328,13 @@ fn run_control(args: &[&str]) -> bool {
   }
 }
 
-// Method numbers are stable in ytmd protocol 2.
+// Method numbers are stable in ytmd protocol 2, except SYNC_PLAYLIST_QUEUE, which
+// nix/ytmd-playlist-edit.patch appends after Refresh and must match.
 const STATUS: u16 = 4;
 const PLAY_ALL: u16 = 6;
 const TOGGLE_SHUFFLE: u16 = 16;
 const MOVE: u16 = 19;
-const SYNC_PLAYLIST_QUEUE: u16 = 33;
+const SYNC_PLAYLIST_QUEUE: u16 = 32;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -418,8 +419,6 @@ impl Playlist {
 #[serde(rename_all = "PascalCase")]
 struct Call {
   method: u16,
-  #[serde(rename = "Ref")]
-  reference: Option<Reference>,
   #[serde(rename = "IDs")]
   ids: Option<QueueSelection>,
   #[serde(rename = "Move")]
@@ -432,14 +431,6 @@ struct MoveArgs {
   from: i32,
   to: i32,
   expected: Vec<String>,
-}
-
-#[derive(Serialize, SchemaSerialize)]
-struct Reference {
-  #[serde(rename = "ID")]
-  id: String,
-  #[serde(rename = "SongID")]
-  song_id: String,
 }
 
 #[derive(Default, Serialize, SchemaSerialize)]
