@@ -20,7 +20,6 @@ use wayland_protocols::ext::background_effect::v1::client::{
 use wayland_protocols::wp::cursor_shape::v1::client::{
   wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
-use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
@@ -259,7 +258,6 @@ pub struct Desktop {
   shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
   effects: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
   viewporter: Option<wp_viewporter::WpViewporter>,
-  pixels: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
   cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
   cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
   bar: Option<Surface>,
@@ -279,7 +277,6 @@ pub struct Desktop {
   backdrop_keyboard_focus: bool,
   picker_keyboard_focus: bool,
   bar_on_demand: bool,
-  bar_overlay: bool,
   target: Option<Layer>,
   xy: (f64, f64),
   axis: AxisFrame,
@@ -297,7 +294,6 @@ impl Desktop {
     let shell = globals.bind(&qh, 4..=5, ())?;
     let effects = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter = globals.bind(&qh, 1..=1, ()).ok();
-    let pixels = globals.bind(&qh, 1..=1, ()).ok();
     let cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
     // Version 8 reports high-resolution wheel steps.
     let _ = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=8, ());
@@ -310,7 +306,6 @@ impl Desktop {
       shell,
       effects,
       viewporter,
-      pixels,
       cursor_shapes,
       cursor: None,
       bar: None,
@@ -330,7 +325,6 @@ impl Desktop {
       backdrop_keyboard_focus: false,
       picker_keyboard_focus: false,
       bar_on_demand: false,
-      bar_overlay: false,
       target: None,
       xy: (0.0, 0.0),
       axis: AxisFrame::default(),
@@ -358,7 +352,6 @@ impl Desktop {
     self.bar = None;
     self.bar_output = None;
     self.bar_on_demand = false;
-    self.bar_overlay = false;
     self.repeated_key = None;
     if std::mem::take(&mut self.bar_keyboard_focus) {
       self.actions.push(Action::BarFocusLost);
@@ -367,14 +360,26 @@ impl Desktop {
     self.model.borrow_mut().bar_closed();
   }
 
-  fn create_backdrop(&self) -> Option<Backdrop> {
-    let viewport = self.viewporter.as_ref()?;
-    let pixels = self.pixels.as_ref()?;
+  fn create_backdrop(&self, viewport: &wp_viewporter::WpViewporter) -> Result<Backdrop> {
+    // Niri supports viewports but does not advertise the single-pixel buffer protocol.
+    let file = memfd_create(c"lintel-backdrop", MemfdFlags::CLOEXEC)?;
+    ftruncate(&file, 4)?;
+    let pool = self.shm.create_pool(file.as_fd(), 4, &self.qh, ());
+    let buffer = pool.create_buffer(
+      0,
+      1,
+      1,
+      4,
+      wl_shm::Format::Argb8888,
+      &self.qh,
+      Layer::Backdrop,
+    );
+    pool.destroy();
     let (surface, layer) = self.layer_surface(Layer::Backdrop, (0, 0), self.bar_output.as_ref());
     surface.commit();
-    Some(Backdrop {
+    Ok(Backdrop {
       viewport: viewport.get_viewport(&surface, &self.qh, ()),
-      buffer: pixels.create_u32_rgba_buffer(0, 0, 0, 0, &self.qh, Layer::Backdrop),
+      buffer,
       surface,
       layer,
       configure: None,
@@ -531,7 +536,7 @@ impl Desktop {
     let surface = self.compositor.create_surface(&self.qh, kind);
     let full = Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right;
     let (namespace, level, anchor) = match kind {
-      Layer::Bar => ("top-bar", Level::Top, Anchor::Top),
+      Layer::Bar => ("top-bar", Level::Overlay, Anchor::Top),
       Layer::Popup => (
         "desktop-notification",
         Level::Overlay,
@@ -656,6 +661,18 @@ impl Desktop {
   pub fn draw_pending(&mut self) -> Result<bool> {
     self.ensure_bar();
     self.update_search_focus();
+    let grabbed = self.model.borrow().bar_grabbed;
+    if grabbed && self.backdrop.is_none() && !self.outputs.is_empty() {
+      if let Some(viewporter) = &self.viewporter {
+        self.backdrop = Some(self.create_backdrop(viewporter)?);
+        // Map notifications above the new input surface, including cards already on screen.
+        if self.popup.is_some() {
+          self.close_popup();
+        }
+      }
+    } else if !grabbed && self.backdrop.is_some() {
+      self.close_backdrop();
+    }
     let popup_height = self.model.borrow().popup_height();
     if let Some(height) = popup_height {
       let wanted = (POPUP_WIDTH, height);
@@ -678,38 +695,18 @@ impl Desktop {
     } else if !picker && self.picker.is_some() {
       self.close_picker();
     }
-    let grabbed = self.model.borrow().bar_grabbed;
-    if grabbed && self.backdrop.is_none() && !self.outputs.is_empty() {
-      self.backdrop = self.create_backdrop();
-    } else if !grabbed && self.backdrop.is_some() {
-      self.close_backdrop();
-    }
     let model = self.model.borrow();
     let draw = |surface: &mut Surface, kind| {
       Self::draw(&self.shm, &self.compositor, &self.qh, surface, &model, kind)
     };
     if let Some(bar) = &mut self.bar {
-      let mut commit = false;
       let wanted = (
         WIDTH,
         bar_buffer_height(bar.animate_height(model.bar_height())?),
       );
-      let overlay = wanted.1 > ui::REVEAL_HEIGHT;
-      if self.bar_overlay != overlay {
-        self.bar_overlay = overlay;
-        bar.layer.set_layer(if overlay {
-          zwlr_layer_shell_v1::Layer::Overlay
-        } else {
-          zwlr_layer_shell_v1::Layer::Top
-        });
-        commit = true;
-      }
       if bar.requested != wanted {
         bar.layer.set_size(wanted.0 as u32, wanted.1 as u32);
         bar.requested = wanted;
-        commit = true;
-      }
-      if commit {
         bar.surface.commit();
       }
       draw(bar, Layer::Bar)?;
@@ -1236,7 +1233,6 @@ delegate_noop!(Desktop: ignore ext_background_effect_manager_v1::ExtBackgroundEf
 delegate_noop!(Desktop: ignore ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1);
 delegate_noop!(Desktop: ignore wp_viewporter::WpViewporter);
 delegate_noop!(Desktop: ignore wp_viewport::WpViewport);
-delegate_noop!(Desktop: ignore wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Desktop: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(Desktop: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
