@@ -334,7 +334,7 @@ fn run() -> Result<()> {
           Action::BarFocusLost => {
             let generation = {
               let state = display.model.borrow();
-              if state.bar_hovered() {
+              if state.bar_grabbed || state.bar_hovered() {
                 continue;
               }
               state.pointer_generation
@@ -342,9 +342,10 @@ fn run() -> Result<()> {
             let display = display.clone();
             glib::timeout_add_local_once(Duration::from_millis(90), move || {
               let mut state = display.model.borrow_mut();
-              if state.pointer_generation == generation
+              if !state.bar_grabbed
+                && state.panel != Panel::None
+                && state.pointer_generation == generation
                 && !state.bar_hovered()
-                && (state.panel != Panel::None || state.bar_grabbed)
               {
                 state.dismiss_bar();
                 drop(state);

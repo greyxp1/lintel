@@ -674,19 +674,30 @@ impl Desktop {
       self.close_backdrop();
     }
     let popup_height = self.model.borrow().popup_height();
-    if let Some(height) = popup_height {
-      let wanted = (POPUP_WIDTH, height);
-      if let Some(popup) = &mut self.popup {
-        if popup.requested != wanted {
-          popup.layer.set_size(wanted.0 as u32, wanted.1 as u32);
+    // Reserve the notification layer before a drawing overlay can open above it.
+    // Keep its place in the stack even when there are no cards to display.
+    let wanted = (POPUP_WIDTH, popup_height.unwrap_or(1));
+    if let Some(popup) = &mut self.popup {
+      if popup.requested != wanted {
+        if popup_height.is_none() {
+          ui::forget_popup_cards();
+          popup.surface.attach(None, 0, 0);
           popup.surface.commit();
-          popup.requested = wanted;
+          // Unmapping resets layer-shell state and requires a fresh configure.
+          use zwlr_layer_surface_v1::Anchor;
+          popup.layer.set_anchor(Anchor::Top | Anchor::Right);
+          popup.layer.set_margin(HEIGHT + 8, 16, 0, 0);
+          popup.configure = None;
+          popup.frame = None;
+          popup.backing.clear();
+          popup.blur_size = None;
         }
-      } else if !self.outputs.is_empty() {
-        self.popup = Some(self.create(Layer::Popup, wanted, None));
+        popup.layer.set_size(wanted.0 as u32, wanted.1 as u32);
+        popup.surface.commit();
+        popup.requested = wanted;
       }
-    } else if self.popup.is_some() {
-      self.close_popup();
+    } else if !self.outputs.is_empty() {
+      self.popup = Some(self.create(Layer::Popup, wanted, None));
     }
     let picker = self.model.borrow().picker.visible();
     if picker && self.picker.is_none() && !self.outputs.is_empty() {
@@ -728,13 +739,13 @@ impl Desktop {
         bar.surface.commit();
       }
     }
-    for (surface, kind) in [
-      (&mut self.popup, Layer::Popup),
-      (&mut self.picker, Layer::Picker),
-    ] {
-      if let Some(surface) = surface {
-        draw(surface, kind)?;
-      }
+    if popup_height.is_some()
+      && let Some(popup) = &mut self.popup
+    {
+      draw(popup, Layer::Popup)?;
+    }
+    if let Some(picker) = &mut self.picker {
+      draw(picker, Layer::Picker)?;
     }
     for (&(name, corner), surface) in &mut self.corners {
       draw(surface, Layer::Corner(name, corner))?;
