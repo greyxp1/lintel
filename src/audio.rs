@@ -53,6 +53,30 @@ impl MusicChannel {
       Self::Send => "desktop_shell_music_send",
     }
   }
+
+  /// Node volume at a full slider. A full-scale send would mask the voice it is mixed with, so
+  /// the send tops out at the level of comfortable listening.
+  fn full(self) -> f64 {
+    match self {
+      Self::Listen => 1.0,
+      Self::Send => 0.8,
+    }
+  }
+
+  fn slider(self, node_percent: f64) -> u8 {
+    (node_percent / self.full()).round().min(255.0) as u8
+  }
+
+  fn set_level(self, target: &str, percent: u8) -> io::Result<()> {
+    let value = format!("{:.2}%", f64::from(percent) * self.full());
+    let status = Command::new("wpctl")
+      .args(["set-volume", target, &value])
+      .status()?;
+    if !status.success() {
+      return Err(io::Error::other("Could not set audio volume"));
+    }
+    Ok(())
+  }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,8 +292,26 @@ fn saved_music() -> std::sync::MutexGuard<'static, SavedMusic> {
 }
 
 pub fn set_music(channel: MusicChannel, node: u64, change: LevelChange) -> io::Result<Volume> {
+  let target = node.to_string();
   let mut saved = saved_music();
-  let volume = set_target(&node.to_string(), change)?;
+  let volume = if let LevelChange::Slider(Some(percent)) = change {
+    channel.set_level(&target, percent)?;
+    Volume {
+      percent,
+      muted: get_target(&target)?.muted,
+    }
+  } else {
+    let node = set_target(&target, change)?;
+    // The read back volume is too coarse to recover the slider position exactly.
+    let percent = saved.levels[channel as usize].map_or_else(
+      || channel.slider(node.percent.into()),
+      |level| level.percent,
+    );
+    Volume {
+      percent,
+      muted: node.muted,
+    }
+  };
   saved.set(channel, volume);
   saved.save()?;
   Ok(volume)
@@ -288,15 +330,13 @@ pub fn music_levels(objects: &[Value]) -> [Option<(u64, Volume)>; 2] {
       .reduce(f64::max)?;
     let mut volume = Volume {
       // WirePlumber's displayed gain is cubic.
-      percent: (gain.cbrt() * 100.0).round() as u8,
+      percent: channel.slider(gain.cbrt() * 100.0),
       muted: props["mute"].as_bool().unwrap_or(false),
     };
     if let Some(wanted) = saved.levels[channel as usize] {
       let target = node.to_string();
-      if wanted.percent != volume.percent
-        && let Ok(updated) = set_target(&target, LevelChange::Slider(Some(wanted.percent)))
-      {
-        volume = updated;
+      if wanted.percent != volume.percent && channel.set_level(&target, wanted.percent).is_ok() {
+        volume.percent = wanted.percent;
       }
       if wanted.muted != volume.muted
         && Command::new("wpctl")
