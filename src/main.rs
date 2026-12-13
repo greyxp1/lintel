@@ -17,9 +17,8 @@ mod ui;
 mod wayland;
 
 use std::cell::{Cell, RefCell};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -37,7 +36,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "Wayland desktop shell
 
 Usage: lintel [OPTIONS]
-       lintel player [YTM ARGUMENTS]
+       lintel player [COMMAND]
        lintel music [LIBRARY ARGUMENTS]
        lintel toggle-bar
        lintel toggle-audio
@@ -73,15 +72,10 @@ fn run() -> Result<()> {
   }
   let mut args = std::env::args().skip(1).peekable();
   if args.peek().is_some_and(|arg| arg == "music") {
-    return Err(
-      Command::new("lintel-ytmusic")
-        .args(args.skip(1))
-        .exec()
-        .into(),
-    );
+    return media::cli(args.skip(1).collect());
   }
   if args.peek().is_some_and(|arg| arg == "player") {
-    return Err(Command::new("ytm").args(args.skip(1)).exec().into());
+    return media::player_cli(args.skip(1).collect());
   }
   if let Some(method) = args.peek().and_then(|arg| match arg.as_str() {
     "toggle-bar" => Some("ToggleBar"),
@@ -184,7 +178,6 @@ fn run() -> Result<()> {
     wants_write: Cell::new(false),
     search_timer: RefCell::new(None),
     model: model.clone(),
-    socket: Path::new(&runtime).join("yt-music-player/ytmd.sock"),
     pinned,
   });
 
@@ -211,23 +204,9 @@ fn run() -> Result<()> {
     }
   });
 
-  let watch_player = {
-    let display = display.clone();
-    let router = router.clone();
-    let watching = Cell::new(false);
-    move || {
-      if !watching.replace(true) {
-        MainContext::default().spawn_local(watch_tracks(
-          media::subscribe_tracks(display.socket.clone()),
-          display.clone(),
-          router.clone(),
-        ));
-      }
-    }
-  };
-  if display.socket.exists() {
-    watch_player();
-  }
+  let tracks = media::subscribe_tracks();
+  media::register()?;
+  MainContext::default().spawn_local(watch_tracks(tracks, display.clone(), router.clone()));
 
   let bar_display = display.clone();
   let audio_display = display.clone();
@@ -405,7 +384,6 @@ fn run() -> Result<()> {
             );
           }
           Action::PlayResult(song) => {
-            watch_player();
             let mut state = display.model.borrow_mut();
             if state.playlist_busy {
               continue;
@@ -414,9 +392,8 @@ fn run() -> Result<()> {
             state.playlist_busy = true;
             state.playlist_error = None;
             drop(state);
-            let socket = display.socket.clone();
             display.request(
-              move || media::play_result(&socket, song),
+              move || media::play_result(song),
               |display, result| {
                 display.update(|state| {
                   state.playlist_busy = false;
@@ -432,9 +409,8 @@ fn run() -> Result<()> {
             );
           }
           Action::Reorder { expected, from, to } => {
-            let socket = display.socket.clone();
             display.request(
-              move || media::move_queue(&socket, expected.as_ref().clone(), from, to),
+              move || media::move_queue(&expected, from, to),
               |display, result| {
                 if let Err(error) = result {
                   display.update(|state| {
@@ -479,7 +455,6 @@ fn run() -> Result<()> {
             queue_volume(display, AudioChange::Slider(target, value));
           }
           Action::ToggleMic => {
-            watch_player();
             display.update(|state| {
               state.mic_route = !state.mic_route;
               state.mic_pending = state.mic_route;
@@ -493,9 +468,6 @@ fn run() -> Result<()> {
           }
           Action::OpenMusic | Action::SignIn => {
             let sign_in = matches!(action, Action::SignIn);
-            if !sign_in && (display.socket.exists() || media::has_saved_player()) {
-              watch_player();
-            }
             let use_cache = !sign_in && !display.model.borrow().library_checked;
             if use_cache && let Some(playlists) = media::cached_library() {
               display.update(|state| state.set_library(&display.pinned, playlists));
@@ -596,7 +568,6 @@ fn run() -> Result<()> {
             state.library_revision = state.library_revision.wrapping_add(1);
             state.library_refreshing = false;
             drop(state);
-            let player_running = display.socket.exists();
             display.request(media::logout, move |display, result| {
               display.update(|state| {
                 state.playlist_busy = false;
@@ -618,15 +589,12 @@ fn run() -> Result<()> {
                   state.set_lyrics(Default::default());
                   state.lyrics_status = None;
                   state.invalidate_playlist_sync();
-                  if player_running {
-                    media::control("pause", false);
-                  }
+                  media::control("pause", false);
                 }
               });
             });
           }
           Action::Play(playlist) => {
-            watch_player();
             let mut state = display.model.borrow_mut();
             if state.playlist_busy
               || state
@@ -699,8 +667,7 @@ fn run() -> Result<()> {
                   .map(|(song, position)| (song.clone(), position));
                 display.refresh();
                 fetch_art(&display);
-                let socket = display.socket.clone();
-                display.request(move || prepared.play(&socket), finish);
+                display.request(move || prepared.play(), finish);
               },
             );
           }
@@ -723,9 +690,8 @@ fn run() -> Result<()> {
             state.playlist_error = None;
             drop(state);
             display.refresh();
-            let socket = display.socket.clone();
             display.request(
-              move || media::remove_song(&socket, previous, queue, &song),
+              move || media::remove_song(previous, queue, &song),
               move |display, result| {
                 let mut state = display.model.borrow_mut();
                 if state.playlist_epoch != epoch {
@@ -798,6 +764,7 @@ fn run() -> Result<()> {
     });
   }
   main_loop.run();
+  media::shutdown();
   recorder.shutdown();
   let _ = router.send(Route::Stop);
   let _ = route_worker.join();
@@ -813,6 +780,7 @@ async fn watch_tracks(
   let mut prefetched_song = String::new();
   while let Ok(next) = updates.recv().await {
     let mut state = display.model.borrow_mut();
+    media::notify(&state.track, &next);
     if state.track == next {
       continue;
     }
@@ -1199,8 +1167,6 @@ struct Display {
   wants_write: Cell<bool>,
   search_timer: RefCell<Option<(Instant, glib::SourceId)>>,
   model: Rc<RefCell<Model>>,
-  /// The YouTube Music player's control socket.
-  socket: PathBuf,
   pinned: Vec<media::Playlist>,
 }
 
@@ -1496,9 +1462,8 @@ fn refresh_active(display: &Rc<Display>) {
   let epoch = state.playlist_epoch;
   state.playlist_syncing = true;
   drop(state);
-  let socket = display.socket.clone();
   display.request(
-    move || media::refresh_playlist(&socket, playlist, queue),
+    move || media::refresh_playlist(playlist, queue),
     move |display, result| {
       let mut state = display.model.borrow_mut();
       if state.playlist_epoch != epoch {

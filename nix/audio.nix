@@ -36,6 +36,13 @@ in {
   config = lib.mkIf cfg.enable {
     systemd.user.services.lintel.environment.LINTEL_MUSIC_MIX = "1";
     services.pipewire.alsa.enable = true;
+    # The microphone mix already carries this stream during screenshares.
+    services.pipewire.extraConfig.client."92-lintel-music"."stream.rules" = [
+      {
+        matches = [{"target.object" = "desktop_shell_music_sink";}];
+        actions.update-props."node.virtual" = true;
+      }
+    ];
     services.pipewire.extraConfig.pipewire."92-desktop-shell-music-mic"."context.modules" = [
       (loopback {
           "node.name" = "desktop_shell_music_sink";
