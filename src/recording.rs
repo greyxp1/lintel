@@ -353,6 +353,8 @@ fn tick(display: Rc<Display>, started_at: Instant) {
 
 fn recorder() -> Command {
   let mut command = Command::new(RECORDER);
+  // GPU Screen Recorder defaults to :0 when DISPLAY is absent, even for portal capture.
+  command.env("DISPLAY", "");
   // Terminal interrupts reach Lintel, which stops recorders itself.
   command
     .stdin(Stdio::null())
