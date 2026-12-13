@@ -10,14 +10,13 @@ async-channel = "2.5"
 cairo-rs = "0.21.5"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 crc32fast = "1.5"
-curl = "0.4"
+curl = { version = "0.4", default-features = false }
 flate2 = "1"
 gio = { version = "0.21.5", features = ["v2_72"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
 opus-pure = "0.2.6"
 pango = "0.21.5"
 pangocairo = "0.21.5"
-regex = "1"
 rustix = { version = "1.1.5", features = ["fs", "mm", "process", "rand", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,5 +28,6 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 xkbcommon = { version = "0.9", default-features = false }
 
 [profile.release]
-lto = "thin"
+lto = true
+opt-level = "s"
 strip = true

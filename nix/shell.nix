@@ -2,6 +2,7 @@
   alsa-lib,
   cairo,
   curl,
+  curlMinimal,
   gh,
   glib,
   gpu-screen-recorder,
@@ -9,7 +10,6 @@
   librsvg,
   libxkbcommon,
   makeWrapper,
-  openssl,
   pango,
   pipewire,
   pulseaudio,
@@ -26,7 +26,11 @@
     src = lib.cleanSource ../.;
     cargoLock.lockFile = ../Cargo.lock;
     nativeBuildInputs = [makeWrapper pkg-config];
-    buildInputs = [alsa-lib curl openssl cairo glib librsvg pango libxkbcommon];
+    buildInputs = [alsa-lib cairo glib librsvg pango libxkbcommon (curlMinimal.override {
+      gssSupport = false;
+      scpSupport = false;
+    })];
+    env.NIX_LDFLAGS = "-z pack-relative-relocs";
     # cargoBuildHook disables the profile's strip and stdenv only strips debug info by default
     stripAllList = ["bin"];
     postFixup = ''

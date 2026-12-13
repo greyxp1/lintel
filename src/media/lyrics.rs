@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::io::Read;
-use std::sync::{LazyLock, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use regex::Regex;
+use gio::glib::{Regex, RegexCompileFlags, RegexMatchFlags};
 use serde_json::{Value, json};
 
 use super::youtube::{Client, cache_file, find, items, recent, request, save, string};
@@ -20,10 +20,22 @@ fn line(text: &str, start: Option<f64>) -> LyricLine {
   }
 }
 
+fn pattern(expression: &str) -> Regex {
+  Regex::new(
+    expression,
+    RegexCompileFlags::empty(),
+    RegexMatchFlags::empty(),
+  )
+  .unwrap()
+  .unwrap()
+}
+
 fn timed(sheet: &str, relative: bool) -> Vec<LyricLine> {
-  static KRC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(\d+),(\d+),-?\d+>").unwrap());
-  static YRC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d+),(\d+),-?\d+\)").unwrap());
-  let stamp = if relative { &*KRC } else { &*YRC };
+  let stamp = pattern(if relative {
+    r"<(\d+),(\d+),-?\d+>"
+  } else {
+    r"\((\d+),(\d+),-?\d+\)"
+  });
   sheet
     .trim_start_matches('\u{feff}')
     .lines()
@@ -33,22 +45,19 @@ fn timed(sheet: &str, relative: bool) -> Vec<LyricLine> {
       let start = start.parse::<u32>().ok()? as f64 / 1000.;
       let end = start + length.parse::<u32>().ok()? as f64 / 1000.;
       let mut words = Vec::new();
-      let mut parts = stamp.captures_iter(body).peekable();
-      let mut text = body[..parts.peek()?.get(0)?.start()].to_string();
-      while let Some(part) = parts.next() {
-        let fragment = &body[part.get(0)?.end()
-          ..parts
-            .peek()
-            .and_then(|p| p.get(0))
-            .map_or(body.len(), |m| m.start())];
+      // GLib includes the captured start and length before each fragment.
+      let parts = stamp.split(body, RegexMatchFlags::empty());
+      let (prefix, parts) = parts.split_first()?;
+      let mut text = prefix.to_string();
+      for [at, span, fragment] in parts.as_chunks::<3>().0 {
         text.push_str(fragment);
         if fragment.trim().is_empty() {
           continue;
         }
-        let at = part[1].parse::<u32>().ok()? as f64 / 1000. + if relative { start } else { 0. };
+        let at = at.parse::<u32>().ok()? as f64 / 1000. + if relative { start } else { 0. };
         words.push(LyricWord {
           start: at,
-          end: Some(at + part[2].parse::<u32>().ok()? as f64 / 1000.),
+          end: Some(at + span.parse::<u32>().ok()? as f64 / 1000.),
           end_byte: text.len() as u32,
         });
       }
@@ -63,10 +72,14 @@ fn timed(sheet: &str, relative: bool) -> Vec<LyricLine> {
 }
 
 fn clean(title: &str) -> String {
-  static CREDITS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s*[\[(](?:(?:feat\.?|ft\.?|featuring)\s+[^)\]]+|official (?:music )?video|official audio|lyrics?)[)\]]|\s+[-–—]\s+(?:feat\.?|ft\.?|featuring)\s+.+$").unwrap()
-  });
-  CREDITS.replace_all(title, "").trim().into()
+  let credits = pattern(
+    r"(?i)\s*[\[(](?:(?:feat\.?|ft\.?|featuring)\s+[^)\]]+|official (?:music )?video|official audio|lyrics?)[)\]]|\s+[-–—]\s+(?:feat\.?|ft\.?|featuring)\s+.+$",
+  );
+  credits
+    .replace_literal(title, 0, "", RegexMatchFlags::empty())
+    .unwrap()
+    .trim()
+    .into()
 }
 
 fn normalized(name: &str) -> String {
@@ -78,11 +91,10 @@ fn normalized(name: &str) -> String {
 }
 
 fn names(artist: &str) -> HashSet<String> {
-  static SEP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)[,;&、]|\s+(?:feat\.?|ft\.?|featuring)\s+").unwrap());
-  SEP
-    .split(artist)
-    .map(normalized)
+  pattern(r"(?i)[,;&、]|\s+(?:feat\.?|ft\.?|featuring)\s+")
+    .split(artist, RegexMatchFlags::empty())
+    .iter()
+    .map(|name| normalized(name))
     .filter(|s| !s.is_empty())
     .collect()
 }
