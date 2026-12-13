@@ -1,3 +1,5 @@
+mod catalog;
+use crate::media::Playback;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -357,6 +359,7 @@ fn lyric_rows(lines: &[LyricLine]) -> Vec<LyricRow> {
 }
 
 struct PlaylistTarget {
+  tab: MusicTab,
   song: Song,
   results_scroll: Scroll,
   search_row: Option<usize>,
@@ -375,6 +378,7 @@ pub enum SignInStage {
 
 enum MusicConfirmation {
   Remove(Removal),
+  RemoveTrack(Removal),
   SignOut,
 }
 
@@ -406,7 +410,9 @@ pub enum Action {
     rewind: bool,
   },
   OpenMusic,
-  MusicWindow,
+  Catalog,
+  CopySong(String),
+  RemoveTrack(String, String),
   SmallCovers,
   OpenAudio,
   Seek(f64),
@@ -419,7 +425,7 @@ pub enum Action {
   },
   MusicTab(MusicTab),
   Search(String),
-  PlayResult(Song),
+  Playback(Playback),
   AddSong(Playlist, Song),
   DismissBar,
   BarFocusLost,
@@ -550,7 +556,7 @@ pub struct Model {
   pub search_query: String,
   pub search_cursor: usize,
   pub search_cursor_visible: bool,
-  pub search_results: Vec<Song>,
+  pub browser: catalog::Browser,
   pub search_status: Option<String>,
   pub search_pending: Option<Instant>,
   pub search_revision: u64,
@@ -908,10 +914,11 @@ impl Model {
     if panel != Panel::Audio {
       self.audio_events = None;
     }
+    self.close_options();
+    self.close_playlist_picker();
     self.panel = panel;
     self.title_scroll.set(None);
     self.row_scroll.set(None);
-    self.playlist_target = None;
     self.search_row = None;
     self.lyrics_scrolled = false;
     self.audio_hover = Default::default();
@@ -933,11 +940,12 @@ impl Model {
     if self.confirmation.take().is_some() {
       return true;
     }
-    self.close_playlist_picker().is_some()
+    self.close_playlist_picker().is_some() || self.close_options()
   }
 
   fn close_playlist_picker(&mut self) -> Option<Song> {
     let target = self.playlist_target.take()?;
+    self.music_tab = target.tab;
     self.scroll = target.results_scroll;
     self.search_row = target.search_row;
     Some(target.song)
@@ -965,14 +973,11 @@ impl Model {
       Panel::Tray => self.trays.len(),
       Panel::Music => match self.music_tab {
         MusicTab::Playlists => self.playlists.len(),
-        MusicTab::Queue => self
-          .track
-          .queue
-          .len()
-          .saturating_sub(self.track.queue_index + 1),
+        MusicTab::Queue => self.track.queue.len(),
         MusicTab::Lyrics => lyric_rows(&self.lyrics.lines).len(),
+        MusicTab::Search if self.options_open() => 0,
         MusicTab::Search if self.playlist_target.is_some() => self.playlist_targets().count(),
-        MusicTab::Search => self.search_results.len(),
+        MusicTab::Search => self.browser.rows.len(),
       },
       Panel::Audio => self.app_streams().count(),
       Panel::Time => self.day_events(self.calendar_day()).count(),
@@ -1290,7 +1295,11 @@ impl Model {
     match self.panel {
       Panel::Time => (AGENDA_ROW, AGENDA_Y, AGENDA_ROWS as i32 * AGENDA_ROW),
       Panel::Music => match self.music_tab {
-        MusicTab::Playlists => (PLAYLIST_ROW, LIST_Y, TAB_END - LIST_Y),
+        MusicTab::Playlists => (
+          PLAYLIST_ROW,
+          catalog::PLAYLIST_Y,
+          TAB_END - catalog::PLAYLIST_Y,
+        ),
         MusicTab::Queue => (QUEUE_ROW, LIST_Y, TAB_END - LIST_Y),
         MusicTab::Search | MusicTab::Lyrics => (RESULTS_ROW, RESULTS_Y, SEARCH_END - RESULTS_Y),
       },
@@ -1616,7 +1625,8 @@ impl Model {
   }
 
   pub fn wide_music(&self) -> bool {
-    self.panel == Panel::Music && self.signed_in
+    self.panel == Panel::Music
+      && (self.signed_in || (self.library_checked && !self.reconnect && self.signing_in.is_none()))
   }
 
   /// Whether the panel spans the music panel's width instead of the header's.
@@ -1639,7 +1649,7 @@ impl Model {
   fn panel_bottom(&self) -> i32 {
     match self.panel {
       Panel::None => HEIGHT,
-      Panel::Music if !self.signed_in => {
+      Panel::Music if !self.wide_music() => {
         SIGN_IN_Y
           + SIGN_IN_BUTTON_HEIGHT
           + 12
@@ -1690,9 +1700,8 @@ impl Model {
     }
   }
 
-  /// The upcoming queue songs in list order, with their indices in the queue.
   fn queue_songs(&self) -> impl Iterator<Item = (usize, &QueueSong)> {
-    (self.track.queue_index + 1..self.track.queue_songs.len()).map(|row| {
+    (0..self.track.queue_songs.len()).map(|row| {
       let index = self
         .queue_drag
         .as_ref()
@@ -1715,7 +1724,7 @@ impl Model {
       MusicTab::Search if self.playlist_target.is_some() => {
         Box::new(self.playlist_targets().map(|list| list.art.as_str()))
       }
-      MusicTab::Search => Box::new(self.search_results.iter().map(|song| song.art.as_str())),
+      MusicTab::Search => Box::new(self.browser.rows.iter().map(catalog::Row::art)),
       MusicTab::Lyrics => return Vec::new(),
     };
     let rows = self.passing_rows();
@@ -1858,8 +1867,10 @@ impl Model {
 
   pub fn search_keyboard(&self) -> bool {
     self.panel == Panel::Music
-      && self.signed_in
+      && self.wide_music()
       && self.music_tab == MusicTab::Search
+      && !self.options_open()
+      && !self.browsing()
       && self.playlist_target.is_none()
       && self.confirmation.is_none()
   }
@@ -1867,7 +1878,7 @@ impl Model {
   pub fn search_edited(&mut self) {
     self.search_row = None;
     self.search_revision = self.search_revision.wrapping_add(1);
-    self.search_results.clear();
+    self.browser = Default::default();
     self.search_status = None;
     self.add_feedback = None;
     self.scroll = Scroll::default();
@@ -1880,17 +1891,29 @@ impl Model {
       return None;
     }
     let tab = *MUSIC_TABS.get(index)?;
+    self.close_options();
+    if tab == MusicTab::Search && self.browsing() {
+      self.search_query.clear();
+      self.search_cursor = 0;
+      self.search_edited();
+    }
     self.music_tab = tab;
     self.row_scroll.set(None);
     self.playlist_target = None;
     self.search_row = None;
     self.reset_music_scroll();
+    if tab != MusicTab::Search {
+      self.search_pending = None;
+    }
+    if tab == MusicTab::Queue {
+      self.reveal_row(self.track.queue_index);
+    }
     self.cancel_queue_drag();
     Some(Action::MusicTab(tab))
   }
 
   pub fn scroll_focused_panel(&mut self, down: bool) -> bool {
-    if self.panel == Panel::None || self.confirmation.is_some() {
+    if self.panel == Panel::None || self.confirmation.is_some() || self.options_open() {
       return false;
     }
     let steps = Delta::Steps(if down { 1.0 } else { -1.0 });
@@ -1935,6 +1958,20 @@ impl Model {
         }
       })
     });
+    if self.playlist_target.is_none() {
+      while let Some(i) = self.search_row
+        && matches!(self.browser.rows.get(i), Some(catalog::Row::Heading(_)))
+      {
+        if (down || previous.is_none()) && i + 1 < count {
+          self.search_row = Some(i + 1);
+        } else if !down && previous.is_some() && i > 0 {
+          self.search_row = Some(i - 1);
+        } else {
+          self.search_row = previous;
+          break;
+        }
+      }
+    }
     let revealed = self.search_row.is_some_and(|row| self.reveal_row(row));
     revealed || previous != self.search_row
   }
@@ -1970,7 +2007,7 @@ impl Model {
       let end = self.track.queue.len().saturating_sub(1);
       if start <= end {
         let y = f64::from(y.clamp(LIST_Y, TAB_END - 1) - LIST_Y) + offset;
-        let next = (start + (y / f64::from(QUEUE_ROW)) as usize).min(end);
+        let next = ((y / f64::from(QUEUE_ROW)) as usize).clamp(start, end);
         return std::mem::replace(&mut drag.to, next) != next;
       }
     }
@@ -1985,7 +2022,12 @@ impl Model {
     if drag.submitted {
       return None;
     }
-    if drag.from == drag.to || drag.expected != self.track.queue {
+    if drag.from == drag.to && drag.expected == self.track.queue {
+      let cmd = Playback::Jump(drag.from, drag.expected[drag.from].clone());
+      self.queue_drag = None;
+      return Some(Action::Playback(cmd));
+    }
+    if drag.expected != self.track.queue {
       self.queue_drag = None;
       return None;
     }
@@ -2034,10 +2076,6 @@ impl Model {
         .find(|&(_, left, width)| (left..left + width).contains(&x))?;
       if right && panel == Panel::History {
         return Some(Action::ToggleDoNotDisturb);
-      }
-      if right && panel == Panel::Music {
-        self.dismiss_bar();
-        return Some(Action::MusicWindow);
       }
       if self.panel == panel {
         self.select(Panel::None);
@@ -2100,21 +2138,38 @@ impl Model {
           if x >= left + width / 2 + 3 {
             return pending.map(|pending| match pending {
               MusicConfirmation::Remove(removal) => Action::RemoveSong(removal),
+              MusicConfirmation::RemoveTrack(r) => Action::RemoveTrack(r.playlist, r.song),
               MusicConfirmation::SignOut => Action::SignOut,
             });
           }
         }
         return None;
       }
-      let panel = if self.signed_in {
+      let panel = if self.wide_music() {
         MUSIC_PANEL_X..MUSIC_PANEL_X + MUSIC_PANEL_WIDTH
       } else {
         PANEL_X..PANEL_X + PANEL_WIDTH
       };
+      if right
+        && self.wide_music()
+        && (MUSIC_LEFT - 4..PLAYER_X).contains(&x)
+        && (LIST_Y..TAB_END).contains(&y)
+      {
+        if self.music_tab == MusicTab::Search
+          && self.playlist_target.is_none()
+          && !self.options_open()
+          && (RESULTS_Y..SEARCH_END).contains(&y)
+        {
+          return self.catalog_hit(x, y, true);
+        }
+        if self.music_tab == MusicTab::Queue {
+          return self.queue_options(self.list_row_at(y)?);
+        }
+      }
       if right || !panel.contains(&x) {
         return None;
       }
-      if !self.signed_in {
+      if !self.wide_music() {
         if !self.library_checked {
           return (!self.library_refreshing
             && self.playlist_error.is_some()
@@ -2133,8 +2188,30 @@ impl Model {
         return (!self.library_refreshing && !self.playlist_busy && self.sign_in_hit(x, y))
           .then_some(Action::SignIn);
       }
+      if !self.lyrics_view()
+        && self.music_status().is_none()
+        && at(PLAYER_X + 10, PANEL_Y + 253, PLAYER_WIDTH - 20, 17)
+      {
+        return Some(Action::Playback(if x < PLAYER_X + 109 {
+          Playback::Repeat
+        } else {
+          Playback::Volume(
+            (f64::from(x - PLAYER_X - 112) / f64::from(PLAYER_WIDTH - 132)).clamp(0., 1.),
+          )
+        }));
+      }
       let buttons = PANEL_Y + TRANSPORT_Y + self.player_shift();
-      if !self.playlist_busy && at(PLAYER_SIGN_OUT_X, buttons, TAB_WIDTH, 27) {
+      if !self.playlist_busy
+        && at(
+          PLAYER_SIGN_OUT_X,
+          buttons,
+          if self.signed_in { TAB_WIDTH } else { 54 },
+          27,
+        )
+      {
+        if !self.signed_in {
+          return Some(Action::SignIn);
+        }
         self.confirmation = Some(MusicConfirmation::SignOut);
         return None;
       }
@@ -2206,21 +2283,18 @@ impl Model {
       }
       if (MUSIC_LEFT - 4..PLAYER_X).contains(&x) && (LIST_Y..TAB_END).contains(&y) {
         match self.music_tab {
-          MusicTab::Playlists if !self.playlist_busy => {
-            return self
-              .playlists
-              .get(self.list_row_at(y)?)
-              .filter(|playlist| {
-                self
-                  .selected_playlist
-                  .as_ref()
-                  .is_none_or(|active| active.id != playlist.id)
-              })
-              .cloned()
-              .map(Action::Play);
-          }
+          MusicTab::Playlists if !self.playlist_busy => return self.library_hit(x, y),
           MusicTab::Queue => {
-            let index = self.track.queue_index + 1 + self.list_row_at(y)?;
+            let index = self.list_row_at(y)?;
+            if x >= PLAYER_X - 42 {
+              return self.queue_options(index);
+            }
+            if index <= self.track.queue_index {
+              return Some(Action::Playback(Playback::Jump(
+                index,
+                self.track.queue.get(index)?.clone(),
+              )));
+            }
             if index < self.track.queue.len()
               && !self.queue_drag.as_ref().is_some_and(|drag| drag.submitted)
             {
@@ -2244,37 +2318,7 @@ impl Model {
               return Some(Action::AddSong(playlist, song));
             }
           }
-          MusicTab::Search if (RESULTS_Y..SEARCH_END).contains(&y) => {
-            let row = self.list_row_at(y)?;
-            let song = self.search_results.get(row)?.clone();
-            if inside(
-              Some((x.into(), f64::from(y) + self.list_offset())),
-              SAVE_X,
-              RESULTS_Y + row as i32 * RESULTS_ROW + 6,
-              SAVE_WIDTH,
-              30,
-            ) {
-              if !self.adding_song {
-                self.playlist_target = Some(PlaylistTarget {
-                  song,
-                  results_scroll: self.scroll,
-                  search_row: self.search_row,
-                });
-                self.search_row = None;
-                self.add_feedback = None;
-                self.scroll = Scroll::default();
-                return Some(Action::SmallCovers);
-              }
-            } else if !self.playlist_busy {
-              return Some(Action::PlayResult(song));
-            }
-          }
-          MusicTab::Search if y < LIST_Y + 30 => {
-            self.clear_search_focus();
-            let query = self.search_query.trim();
-            return (x >= PLAYER_X - 36 && !query.is_empty())
-              .then(|| Action::Search(query.to_owned()));
-          }
+          MusicTab::Search => return self.catalog_hit(x, y, right),
           _ => {}
         }
       }
@@ -3018,7 +3062,18 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
     )?;
   }
   color(cr, DIM, if model.playlist_busy { 0.5 } else { 1.0 });
-  sign_out_symbol(cr, f64::from(PLAYER_SIGN_OUT_X + TAB_WIDTH / 2), 20.0)?;
+  if model.signed_in {
+    sign_out_symbol(cr, f64::from(PLAYER_SIGN_OUT_X + TAB_WIDTH / 2), 20.0)?;
+  } else {
+    label(
+      cr,
+      "Sign in",
+      (PLAYER_SIGN_OUT_X, 10, 54),
+      12,
+      Semibold,
+      Left,
+    );
+  }
 
   Ok(())
 }
@@ -3206,7 +3261,7 @@ fn paint_search_field(cr: &Context, model: &Model) -> cairo::Result<()> {
   fill_round(cr, (left - 3, LIST_Y, width + 3, 30), 6.0, 0x313244, 1.0)?;
   color(cr, TEXT, 1.0);
   let query = if model.search_query.is_empty() {
-    "Search songs"
+    "Search songs, artists, albums and playlists"
   } else {
     &model.search_query
   };
@@ -3255,12 +3310,16 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     color(cr, if active { model.music_accent() } else { TEXT }, 1.0);
     Ok::<_, cairo::Error>(())
   };
-  for (index, name) in ["Playlists", "Queue", "Lyrics", "Search"]
+  for (index, name) in ["Library", "Queue", "Lyrics", "Search"]
     .into_iter()
     .enumerate()
   {
     let x = TAB_START + index as i32 * MUSIC_TAB_WIDTH;
-    tab(x, MUSIC_TAB_WIDTH, model.music_tab == MUSIC_TABS[index])?;
+    tab(
+      x,
+      MUSIC_TAB_WIDTH,
+      model.active_music_tab() == MUSIC_TABS[index],
+    )?;
     label(
       cr,
       name,
@@ -3308,11 +3367,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   let max = model.list_max();
   let offset = model.list_offset();
   let fade = max > 0.0;
-  let top = if model.music_tab == MusicTab::Search {
-    RESULTS_Y
-  } else {
-    LIST_Y
-  };
+  let (_, top, _) = model.list_frame();
   let rows_clip = (left - 4, top, PLAYER_X - left + 4, bottom - top);
   model.row_animating.set(false);
   cr.save()?;
@@ -3333,8 +3388,17 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   };
   match model.music_tab {
     MusicTab::Playlists => {
+      catalog::library(cr, model)?;
       if model.playlists.is_empty() && !model.playlist_busy {
-        empty("No saved playlists", LIST_Y, 12);
+        empty(
+          if model.signed_in {
+            "No saved playlists"
+          } else {
+            "Sign in to see your library"
+          },
+          catalog::PLAYLIST_Y,
+          12,
+        );
       }
       paint_scrolled(
         cr,
@@ -3364,12 +3428,14 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           }
           let cover = model.small_covers.get(&list.art).and_then(Option::as_ref);
           picture(cr, cover, left, y + 3, 30, "♪")?;
+          color(cr, model.music_accent(), 1.);
+          label(cr, "›", (PLAYER_X - 45, y + 5, 36), 19, Semibold, Center);
           color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
           row_title(
             cr,
             model,
             &list.name,
-            (left + 36, y + 9, width - 36),
+            (left + 36, y + 9, width - 72),
             y,
             PLAYLIST_ROW,
             Normal,
@@ -3392,7 +3458,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             .as_ref()
             .is_some_and(|drag| drag.from == index);
           let rect = (left - 4, y, width + 4, QUEUE_ROW - 2);
-          if dragged || model.hovering(rect) {
+          if dragged || index == model.track.queue_index || model.hovering(rect) {
             fill_round(
               cr,
               rect,
@@ -3401,6 +3467,8 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
               if dragged { 0.29 } else { 0.17 },
             )?;
           }
+          color(cr, model.music_accent(), 1.);
+          label(cr, "…", (PLAYER_X - 40, y + 5, 32), 15, Semibold, Center);
           let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
           picture(cr, cover, left, y + 2, 26, "♪")?;
           color(cr, TEXT, 1.0);
@@ -3408,7 +3476,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             cr,
             model,
             &song.title,
-            (left + 32, y + 7, width - 32),
+            (left + 32, y + 7, width - 70),
             y,
             QUEUE_ROW,
             Normal,
@@ -3476,71 +3544,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         empty("No saved playlists to add to", RESULTS_Y, 14);
       }
     }
-    MusicTab::Search => {
-      paint_search_field(cr, model)?;
-      if let Some(status) = &model.search_status {
-        color(cr, DIM, 1.0);
-        label(cr, status, (left, RESULTS_Y, width), 11, Normal, Left);
-      }
-      paint_scrolled(
-        cr,
-        model,
-        rows_clip,
-        model.search_results.iter(),
-        |row, y, song| {
-          search_highlight(row, y)?;
-          let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
-          picture(cr, cover, left, y + 5, 32, "♪")?;
-          color(cr, TEXT, 1.0);
-          row_title(
-            cr,
-            model,
-            &song.title,
-            (left + 39, y + 4, SAVE_X - left - 46),
-            y,
-            RESULTS_ROW,
-            Semibold,
-          )?;
-          color(cr, DIM, 1.0);
-          label(
-            cr,
-            &song.artist,
-            (left + 39, y + 23, SAVE_X - left - 46),
-            11,
-            Normal,
-            Left,
-          );
-          let rect = (SAVE_X, y + 6, SAVE_WIDTH, 30);
-          let hovered = model.hovering(rect);
-          let alpha = if model.adding_song {
-            0.08
-          } else if hovered {
-            0.26
-          } else {
-            0.13
-          };
-          fill_round(cr, rect, 7.0, model.music_accent(), alpha)?;
-          color(
-            cr,
-            if model.adding_song {
-              DIM
-            } else {
-              model.music_accent()
-            },
-            1.0,
-          );
-          label(
-            cr,
-            "+ Add",
-            (SAVE_X, y + 12, SAVE_WIDTH),
-            12,
-            Semibold,
-            Center,
-          );
-          Ok(())
-        },
-      )?;
-    }
+    MusicTab::Search => catalog::paint(cr, model, rows_clip)?,
   }
   if fade {
     cr.pop_group_to_source()?;
@@ -3565,6 +3569,33 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     model.row_scroll.set(None);
   }
   if model.music_tab == MusicTab::Search
+    && model.browsing()
+    && !model.options_open()
+    && model.playlist_target.is_none()
+    && model
+      .browser
+      .rows
+      .iter()
+      .any(|r| matches!(r, catalog::Row::Song(_)))
+  {
+    color(cr, model.music_accent(), 1.);
+    label(
+      cr,
+      "▶  Play all",
+      (left, SEARCH_END + 4, 96),
+      12,
+      Semibold,
+      Left,
+    );
+    label(
+      cr,
+      "Shuffle",
+      (left + 100, SEARCH_END + 4, 90),
+      12,
+      Semibold,
+      Left,
+    );
+  } else if model.music_tab == MusicTab::Search
     && model.playlist_target.is_none()
     && let Some(feedback) = model.add_feedback.as_deref().or_else(|| {
       model
@@ -3932,7 +3963,9 @@ fn paint_music_confirmation(
 ) -> cairo::Result<()> {
   let (left, top, width) = model.confirmation_geometry();
   let (prompt, confirm) = match pending {
-    MusicConfirmation::Remove(removal) => (format!("Remove {}?", removal.title), "Remove"),
+    MusicConfirmation::Remove(removal) | MusicConfirmation::RemoveTrack(removal) => {
+      (format!("Remove {}?", removal.title), "Remove")
+    }
     MusicConfirmation::SignOut => ("Sign out of YouTube Music?".into(), "Sign out"),
   };
   color(cr, TEXT, 1.0);
@@ -3972,7 +4005,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
       );
       return Ok(());
     }
-    if !model.signed_in {
+    if !model.wide_music() {
       let width = model.sign_in_width();
       round(cr, SIGN_IN_X, SIGN_IN_Y, width, SIGN_IN_BUTTON_HEIGHT, 9.0);
       color(cr, ACCENT, 0.14 + 0.18 * model.sign_in_hover.opacity());
@@ -4081,6 +4114,41 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
           Normal,
           Center,
         );
+      } else {
+        color(cr, model.music_accent(), 1.);
+        let mode = match model.track.repeat {
+          1 => "Repeat all",
+          2 => "Repeat one",
+          _ => "Repeat off",
+        };
+        label(
+          cr,
+          mode,
+          (PLAYER_X + 12, PANEL_Y + 255, 94),
+          11,
+          Semibold,
+          Center,
+        );
+        let width = PLAYER_WIDTH - 132;
+        fill_round(
+          cr,
+          (PLAYER_X + 112, PANEL_Y + 260, width, 4),
+          2.,
+          0x45475a,
+          1.,
+        )?;
+        fill_round(
+          cr,
+          (
+            PLAYER_X + 112,
+            PANEL_Y + 260,
+            (model.track.volume * f64::from(width)) as i32,
+            4,
+          ),
+          2.,
+          model.music_accent(),
+          1.,
+        )?;
       }
       paint_music_library(cr, model)?;
     }

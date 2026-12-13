@@ -1,12 +1,10 @@
 {
-  adwaita-icon-theme,
   alsa-lib,
   cairo,
   curl,
   curlMinimal,
   gh,
   glib,
-  gtk4,
   gpu-screen-recorder,
   lib,
   librsvg,
@@ -29,7 +27,7 @@
     src = lib.cleanSource ../.;
     cargoLock.lockFile = ../Cargo.lock;
     nativeBuildInputs = [makeWrapper pkg-config];
-    buildInputs = [alsa-lib cairo glib gtk4 librsvg pango libxkbcommon (curlMinimal.override {
+    buildInputs = [alsa-lib cairo glib librsvg pango libxkbcommon (curlMinimal.override {
       gssSupport = false;
       scpSupport = false;
     })];
@@ -48,7 +46,6 @@
     '';
     postFixup = ''
       wrapProgram "$out/bin/lintel" --prefix PATH : "${lib.makeBinPath [curl gh gpu-screen-recorder pipewire pulseaudio wireplumber wl-clipboard wtype xdg-utils]}"
-      wrapProgram "$out/bin/lintel-music" --prefix XDG_DATA_DIRS : "${adwaita-icon-theme}/share" --prefix PATH : "${lib.makeBinPath [curl]}"
       ln -s lintel "$out/bin/lintel-pinentry"
     '';
     meta.mainProgram = "lintel";

@@ -15,12 +15,11 @@ use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
 pub use lyrics::lyrics;
-pub use mpris::{notify, player_cli, register, watch_player, window_call};
+pub use mpris::{notify, player_cli, register};
 pub use player::{
-  Snapshot, WindowCommand, control, move_queue, play_result, seek, shutdown, subscribe_tracks,
+  Playback, apply, control, move_queue, queued_song, seek, shutdown, subscribe_tracks,
 };
-pub use youtube::{add_song, cli, logout, playlists, search, sign_in};
-pub use youtube::{catalog, signed_in};
+pub use youtube::{add_song, catalog, cli, logout, playlists, sign_in};
 
 use crate::Result as MediaResult;
 use crate::state;
@@ -31,6 +30,8 @@ pub struct Track {
   pub queue: Arc<Vec<String>>,
   pub queue_songs: Arc<Vec<QueueSong>>,
   pub queue_index: usize,
+  pub repeat: u8,
+  pub volume: f64,
   pub position: f64,
   pub duration: f64,
   pub progressing_since: Option<Instant>,

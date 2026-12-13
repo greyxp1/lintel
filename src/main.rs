@@ -1,14 +1,18 @@
+mod audio;
 mod calendar;
 mod github;
 mod inbox;
 mod line;
 mod mail;
+mod media;
 mod picker;
 mod pinentry;
+mod process;
 mod recognition;
 mod recording;
 mod scroll;
 mod services;
+mod state;
 mod ui;
 mod wayland;
 
@@ -27,7 +31,7 @@ use services::Services;
 use ui::{Action, AudioChange, Model, MusicTab, Panel, Slider};
 use wayland::Desktop;
 
-use lintel::{Result, audio, media, process, state};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const HELP: &str = "Wayland desktop shell
 
@@ -60,12 +64,6 @@ fn main() -> ExitCode {
   }
 }
 
-fn music_window() -> Result<std::process::Command> {
-  Ok(std::process::Command::new(
-    std::env::current_exe()?.with_file_name("lintel-music"),
-  ))
-}
-
 fn run() -> Result<()> {
   if std::env::args_os()
     .next()
@@ -77,8 +75,7 @@ fn run() -> Result<()> {
   if args.peek().is_some_and(|arg| arg == "music") {
     let args = args.skip(1).collect::<Vec<_>>();
     if args == ["open"] {
-      use std::os::unix::process::CommandExt;
-      return Err(music_window()?.exec().into());
+      return services::shell_call("OpenMusic", None);
     }
     return media::cli(args);
   }
@@ -213,24 +210,7 @@ fn run() -> Result<()> {
   });
 
   let tracks = media::subscribe_tracks();
-  let music = display.clone();
-  media::register(move |account| {
-    music.update(|state| {
-      if account {
-        state.library_revision = state.library_revision.wrapping_add(1);
-        state.library_refreshing = false;
-        if let Some(lists) = media::cached_library() {
-          state.set_library(&music.pinned, lists);
-        } else if !media::signed_in() {
-          music.signed_out(state);
-        }
-      } else if state.selected_playlist.is_some() {
-        state.remember_playlist();
-        state.set_playlist(None);
-        state.invalidate_playlist_sync();
-      }
-    });
-  })?;
+  media::register()?;
   MainContext::default().spawn_local(watch_tracks(tracks, display.clone(), router.clone()));
 
   let bar_display = display.clone();
@@ -248,9 +228,13 @@ fn run() -> Result<()> {
   let save_replay = recorder.clone();
   let stop_recording = recorder.clone();
   services.bind_shell(
-    move || {
+    move |music| {
       bar_display.update(|state| {
-        if state.bar_grabbed || state.panel != Panel::None {
+        if music {
+          state.select(Panel::Music);
+          state.bar_visible = true;
+          state.bar_grabbed = true;
+        } else if state.bar_grabbed || state.panel != Panel::None {
           state.dismiss_bar();
         } else {
           state.bar_visible = true;
@@ -258,6 +242,9 @@ fn run() -> Result<()> {
         }
         state.pointer_generation = state.pointer_generation.wrapping_add(1);
       });
+      if music {
+        open_music(&bar_display, false);
+      }
     },
     move || {
       let open = audio_display.update(|state| {
@@ -373,6 +360,46 @@ fn run() -> Result<()> {
             }
           }
           Action::Search(query) => search_music(query, display),
+          Action::Catalog => {
+            fetch_small_covers(display);
+            display.refresh();
+          }
+          Action::CopySong(id) => {
+            display.request(
+              move || {
+                process::copy(
+                  format!("https://music.youtube.com/watch?v={id}").as_bytes(),
+                  &[],
+                )
+                .map_err(Into::into)
+              },
+              |display, result| {
+                display.update(|s| {
+                  s.add_feedback = Some(result.err().unwrap_or_else(|| "Copied song link".into()))
+                })
+              },
+            );
+          }
+          Action::RemoveTrack(id, song) => {
+            let revision = display.model.borrow().search_revision;
+            display.request(
+              move || media::catalog::remove_track(&id, &song),
+              move |display, result| {
+                let mut state = display.model.borrow_mut();
+                if state.search_revision != revision {
+                  return;
+                }
+                if let Err(e) = result {
+                  state.playlist_error = Some(e);
+                } else {
+                  state.reload_catalog();
+                }
+                drop(state);
+                fetch_small_covers(&display);
+                display.refresh();
+              },
+            );
+          }
           Action::AddSong(playlist, song) => {
             let mut state = display.model.borrow_mut();
             if state.adding_song || !state.signed_in {
@@ -408,7 +435,13 @@ fn run() -> Result<()> {
               },
             );
           }
-          Action::PlayResult(song) => {
+          Action::Playback(cmd) => {
+            if !matches!(cmd, media::Playback::Play(..) | media::Playback::Append(_)) {
+              if let Err(error) = media::apply(cmd) {
+                display.update(|state| state.playlist_error = Some(error.to_string()));
+              }
+              continue;
+            }
             let mut state = display.model.borrow_mut();
             if state.playlist_busy {
               continue;
@@ -418,7 +451,7 @@ fn run() -> Result<()> {
             state.playlist_error = None;
             drop(state);
             display.request(
-              move || media::play_result(song),
+              move || media::apply(cmd),
               |display, result| {
                 display.update(|state| {
                   state.playlist_busy = false;
@@ -491,108 +524,8 @@ fn run() -> Result<()> {
               });
             });
           }
-          Action::MusicWindow => {
-            thread::spawn(|| {
-              if let Err(error) = music_window().and_then(|mut cmd| Ok(cmd.status()?)) {
-                eprintln!("Opening music: {error}");
-              }
-            });
-          }
           Action::OpenMusic | Action::SignIn => {
-            let sign_in = matches!(action, Action::SignIn);
-            let use_cache = !sign_in && !display.model.borrow().library_checked;
-            if use_cache && let Some(playlists) = media::cached_library() {
-              display.update(|state| state.set_library(&display.pinned, playlists));
-            }
-            watch_music_clock(display);
-            let load_gains = {
-              let state = display.model.borrow();
-              state.music_mix && state.music_levels.iter().any(Option::is_none)
-            };
-            if load_gains {
-              refresh_audio(display);
-            }
-            fetch_art(display);
-            fetch_small_covers(display);
-            if display.model.borrow().signed_in {
-              fetch_lyrics(display);
-            }
-            if !display.model.borrow().track.playing {
-              refresh_active(display);
-            }
-
-            let mut state = display.model.borrow_mut();
-            if state.library_refreshing
-              || state.playlist_busy
-              || (!sign_in
-                && state
-                  .library_loaded
-                  .is_some_and(|loaded| loaded.elapsed() < Duration::from_secs(60)))
-            {
-              continue;
-            }
-            state.library_refreshing = true;
-            state.signing_in = sign_in.then_some(ui::SignInStage::Browser);
-            if sign_in || !state.signed_in {
-              state.playlist_error = None;
-            }
-            let revision = state.library_revision;
-            drop(state);
-            let progress = sign_in.then(|| {
-              let (send, receive) = async_channel::bounded(1);
-              let display = display.clone();
-              MainContext::default().spawn_local(async move {
-                if receive.recv().await.is_ok() {
-                  let mut state = display.model.borrow_mut();
-                  if state.library_revision == revision && state.signing_in.is_some() {
-                    state.signing_in = Some(ui::SignInStage::Library);
-                    drop(state);
-                    display.refresh();
-                  }
-                }
-              });
-              send
-            });
-            display.request(
-              move || {
-                if let Some(progress) = progress {
-                  media::sign_in(|| {
-                    let _ = progress.try_send(());
-                  })
-                } else {
-                  media::playlists()
-                }
-              },
-              move |display, result| {
-                let mut state = display.model.borrow_mut();
-                if state.library_revision != revision {
-                  return;
-                }
-                state.library_refreshing = false;
-                state.signing_in = None;
-                state.library_checked |= result.is_ok();
-                match result {
-                  Ok(media::Library::Connected(lists)) => {
-                    state.set_library(&display.pinned, lists);
-                    state.library_loaded = Some(Instant::now());
-                  }
-                  Ok(status) => {
-                    state.signed_in = false;
-                    state.reconnect = matches!(status, media::Library::Expired);
-                    state.library_loaded = None;
-                  }
-                  Err(error) if sign_in || !state.signed_in => state.playlist_error = Some(error),
-                  Err(_) => {}
-                }
-                drop(state);
-                fetch_art(&display);
-                fetch_small_covers(&display);
-                if display.model.borrow().signed_in {
-                  fetch_lyrics(&display);
-                }
-                display.refresh();
-              },
-            );
+            open_music(display, matches!(action, Action::SignIn))
           }
           Action::SignOut => {
             let mut state = display.model.borrow_mut();
@@ -843,7 +776,7 @@ async fn watch_tracks(
     state.update_track(next);
     let expanded = state.panel == Panel::Music;
     let art_changed = previous_art != state.cover_url();
-    let lyrics = state.signed_in
+    let lyrics = (state.signed_in || state.wide_music())
       && (track_changed || lyric_metadata_loaded)
       && (state.track.has_lyric_metadata() || (expanded && state.music_tab == MusicTab::Lyrics));
     let upcoming = state.track.queue_index.saturating_add(1);
@@ -1356,45 +1289,117 @@ fn fetch_lyrics(display: &Rc<Display>) {
   );
 }
 
-fn search_music(query: String, display: &Rc<Display>) {
+fn open_music(display: &Rc<Display>, sign_in: bool) {
+  let use_cache = !sign_in && !display.model.borrow().library_checked;
+  if use_cache && let Some(playlists) = media::cached_library() {
+    display.update(|state| state.set_library(&display.pinned, playlists));
+  }
+  watch_music_clock(display);
+  let load_gains = {
+    let state = display.model.borrow();
+    state.music_mix && state.music_levels.iter().any(Option::is_none)
+  };
+  if load_gains {
+    refresh_audio(display);
+  }
+  fetch_art(display);
+  fetch_small_covers(display);
+  if display.model.borrow().signed_in {
+    fetch_lyrics(display);
+  }
+  if !display.model.borrow().track.playing {
+    refresh_active(display);
+  }
+
   let mut state = display.model.borrow_mut();
-  if query.is_empty() || !state.signed_in || state.search_status.as_deref() == Some("Searching…")
+  if state.library_refreshing
+    || state.playlist_busy
+    || (!sign_in
+      && state
+        .library_loaded
+        .is_some_and(|loaded| loaded.elapsed() < Duration::from_secs(60)))
   {
     return;
   }
-  state.search_pending = None;
-  let revision = state.search_revision;
-  state.clear_search_focus();
-  state.search_results.clear();
-  state.search_status = Some("Searching…".into());
-  state.reset_music_scroll();
+  state.library_refreshing = true;
+  state.signing_in = sign_in.then_some(ui::SignInStage::Browser);
+  if sign_in || !state.signed_in {
+    state.playlist_error = None;
+  }
+  let revision = state.library_revision;
   drop(state);
-  display.refresh();
+  let progress = sign_in.then(|| {
+    let (send, receive) = async_channel::bounded(1);
+    let display = display.clone();
+    MainContext::default().spawn_local(async move {
+      if receive.recv().await.is_ok() {
+        let mut state = display.model.borrow_mut();
+        if state.library_revision == revision && state.signing_in.is_some() {
+          state.signing_in = Some(ui::SignInStage::Library);
+          drop(state);
+          display.refresh();
+        }
+      }
+    });
+    send
+  });
   display.request(
-    move || media::search(&query),
+    move || {
+      if let Some(progress) = progress {
+        media::sign_in(|| {
+          let _ = progress.try_send(());
+        })
+      } else {
+        media::playlists()
+      }
+    },
     move |display, result| {
       let mut state = display.model.borrow_mut();
-      if state.search_revision != revision || !state.signed_in {
+      if state.library_revision != revision {
         return;
       }
+      state.library_refreshing = false;
+      state.signing_in = None;
+      state.library_checked |= result.is_ok();
       match result {
-        Ok(songs) => {
-          state.search_status = songs.is_empty().then(|| "No songs found".into());
-          state.search_results = songs;
+        Ok(media::Library::Connected(lists)) => {
+          state.set_library(&display.pinned, lists);
+          state.library_loaded = Some(Instant::now());
         }
-        Err(_) => state.search_status = Some("Search failed".into()),
+        Ok(status) => {
+          state.signed_in = false;
+          state.reconnect = matches!(status, media::Library::Expired);
+          state.library_loaded = None;
+        }
+        Err(error) if sign_in || !state.signed_in => state.playlist_error = Some(error),
+        Err(_) => {}
       }
       drop(state);
+      fetch_art(&display);
       fetch_small_covers(&display);
+      if display.model.borrow().signed_in {
+        fetch_lyrics(&display);
+      }
       display.refresh();
     },
   );
 }
 
+fn search_music(query: String, display: &Rc<Display>) {
+  let mut state = display.model.borrow_mut();
+  if query.is_empty() || !state.wide_music() {
+    return;
+  }
+  state.navigate(query.clone(), media::catalog::Source::Search(query));
+  drop(state);
+  fetch_small_covers(display);
+  display.refresh();
+}
+
 fn fetch_art(display: &Rc<Display>) {
   let mut state = display.model.borrow_mut();
   let url = state.cover_url();
-  if !state.signed_in
+  if (!state.signed_in && !state.wide_music())
     || url.is_empty()
     || state
       .large_cover
@@ -1428,8 +1433,33 @@ fn fetch_art(display: &Rc<Display>) {
 
 fn fetch_small_covers(display: &Rc<Display>) {
   let mut state = display.model.borrow_mut();
-  if state.panel != Panel::Music || !state.signed_in {
+  if !state.wide_music() {
     return;
+  }
+  if let Some((source, token)) = state.catalog_request() {
+    let revision = state.search_revision;
+    display.request(
+      move || media::catalog::load(&source, token.as_deref()),
+      move |display, result| {
+        let mut state = display.model.borrow_mut();
+        if revision != state.search_revision {
+          return;
+        }
+        state.browser.loading = false;
+        match result {
+          Ok(page) => {
+            state.browser.append(page);
+            if state.browser.rows.is_empty() {
+              state.search_status = Some("No music found".into());
+            }
+          }
+          Err(error) => state.search_status = Some(error),
+        }
+        drop(state);
+        fetch_small_covers(&display);
+        display.refresh();
+      },
+    );
   }
   let covers: Vec<_> = state
     .visible_cover_urls()

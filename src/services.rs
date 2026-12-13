@@ -283,7 +283,7 @@ impl Services {
 
   pub fn bind_shell(
     &self,
-    bar: impl Fn() + 'static,
+    bar: impl Fn(bool) + 'static,
     toggle: impl Fn() + 'static,
     step: impl Fn(i32) + 'static,
     picker: impl Fn(Mode, &str) + 'static,
@@ -292,7 +292,7 @@ impl Services {
   ) -> Result<()> {
     claim(&self.bus, SHELL)?;
     let interface = DBusNodeInfo::for_xml(
-      "<node><interface name='org.lintel.Shell'><method name='ToggleBar'/>\
+      "<node><interface name='org.lintel.Shell'><method name='ToggleBar'/><method name='OpenMusic'/>\
       <method name='ToggleAudio'/>\
       <method name='ToggleRecording'/>\
       <method name='SaveReplay'/>\
@@ -307,7 +307,8 @@ impl Services {
       .register_object(SHELL_PATH, &interface)
       .method_call(move |_, _, _, _, method, args, invocation| {
         match method {
-          "ToggleBar" => bar(),
+          "ToggleBar" => bar(false),
+          "OpenMusic" => bar(true),
           "ToggleAudio" => toggle(),
           "ToggleRecording" => record(),
           "SaveReplay" => replay(),
