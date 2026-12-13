@@ -48,10 +48,21 @@ impl Row {
   }
 }
 
+struct CachedPage {
+  source: Source,
+  loaded: Instant,
+  rows: Vec<Row>,
+  next: Option<String>,
+  paged: bool,
+  scroll: Scroll,
+}
+
 #[derive(Default)]
 pub struct Browser {
   pub rows: Vec<Row>,
   history: Vec<(String, Source)>,
+  recent: VecDeque<CachedPage>,
+  loaded: Option<Instant>,
   cursor: usize,
   next: Option<String>,
   paged: bool,
@@ -60,7 +71,31 @@ pub struct Browser {
 }
 
 impl Browser {
+  pub fn invalidate(&mut self) {
+    self.recent.clear();
+    self.loaded = None;
+  }
+
+  fn remember(&mut self, scroll: Scroll) {
+    if let Some(loaded) = self.loaded.take()
+      && !self.rows.is_empty()
+      && self.rows.len() <= 400
+      && !self.loading
+    {
+      self.recent.truncate(7);
+      self.recent.push_front(CachedPage {
+        source: self.history[self.cursor].1.clone(),
+        loaded,
+        rows: std::mem::take(&mut self.rows),
+        next: self.next.take(),
+        paged: self.paged,
+        scroll,
+      });
+    }
+  }
+
   pub fn append(&mut self, page: Page) {
+    self.loaded.get_or_insert_with(Instant::now);
     if let Some(header) = page.header
       && !header.name.is_empty()
     {
@@ -75,6 +110,15 @@ impl Browser {
       self.rows.extend(section.songs.into_iter().map(Row::Song));
       self.rows.extend(section.links.into_iter().map(Row::Link));
     }
+  }
+
+  pub(super) fn clear_search(&mut self, scroll: Scroll) {
+    self.remember(scroll);
+    let recent = std::mem::take(&mut self.recent);
+    *self = Self {
+      recent,
+      ..Default::default()
+    };
   }
 
   fn playlist(&self) -> Option<&str> {
@@ -138,6 +182,11 @@ impl Model {
 
   pub fn navigate(&mut self, title: String, source: Source) -> Action {
     let b = &mut self.browser;
+    b.remember(if self.music_tab == MusicTab::Search {
+      self.scroll
+    } else {
+      self.catalog_scroll
+    });
     if self.music_tab == MusicTab::Playlists {
       b.history.clear();
     }
@@ -146,10 +195,32 @@ impl Model {
       b.history.push((title, source));
     }
     b.cursor = b.history.len() - 1;
-    self.reload_catalog()
+    self.show_catalog()
+  }
+
+  fn show_catalog(&mut self) -> Action {
+    let action = self.reload_catalog();
+    let b = &mut self.browser;
+    if let Some(i) = b
+      .recent
+      .iter()
+      .position(|p| p.source == b.history[b.cursor].1)
+      && let Some(page) = b.recent.remove(i)
+      && page.loaded.elapsed() < Duration::from_secs(120)
+    {
+      b.rows = page.rows;
+      b.loaded = Some(page.loaded);
+      b.paged = page.paged;
+      b.next = page.next;
+      self.scroll = page.scroll;
+      self.catalog_scroll = page.scroll;
+    }
+    action
   }
 
   pub fn reload_catalog(&mut self) -> Action {
+    self.catalog_scroll = Scroll::default();
+    self.list_started = Some(Instant::now());
     self.music_tab = MusicTab::Search;
     self.search_pending = None;
     self.search_status = None;
@@ -161,6 +232,7 @@ impl Model {
     b.options = None;
     b.next = None;
     b.loading = false;
+    b.loaded = None;
     b.paged = false;
     b.rows.clear();
     self.search_query = match &b.history[b.cursor].1 {
@@ -284,12 +356,16 @@ impl Model {
           if self.browser.cursor == 0 {
             return self.music_tab_shortcut(0);
           }
+          self.browser.remember(self.scroll);
           self.browser.cursor -= 1;
+          return Some(self.show_catalog());
         } else if x < TAB_START + 68 {
           if self.browser.cursor + 1 >= self.browser.history.len() {
             return None;
           }
+          self.browser.remember(self.scroll);
           self.browser.cursor += 1;
+          return Some(self.show_catalog());
         } else if x < PLAYER_X - 43 {
           return None;
         }

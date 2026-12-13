@@ -161,7 +161,7 @@ impl BarMotion {
 
   fn height(&self) -> i32 {
     let fraction = (self.started.elapsed().as_secs_f64() / Self::DURATION.as_secs_f64()).min(1.0);
-    let eased = fraction * fraction * (3.0 - 2.0 * fraction);
+    let eased = 1.0 - (1.0 - fraction).powi(3);
     self.from + (f64::from(self.to - self.from) * eased).round() as i32
   }
 }
@@ -1421,6 +1421,12 @@ impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
       Layer::Bar => {
         if surface.motion.is_some() || model.panel_hover_animating() {
           surface.dirty = true;
+        }
+        if model.wide_music() && !model.lyrics_view() && model.list_started.is_some() {
+          surface.damage.add(ui::BarRegion::MusicList);
+          if model.list_progress() >= 1. {
+            model.list_started = None;
+          }
         }
         if model.step_scroll(now) {
           match model.scroll_region() {

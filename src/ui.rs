@@ -23,7 +23,7 @@ pub(crate) const ACCENT: u32 = 0xcba6f7;
 pub(crate) const ERROR: u32 = 0xf38ba8;
 
 const HEADER_WIDTH: i32 = 408;
-pub const WIDTH: i32 = 644;
+pub const WIDTH: i32 = 784;
 pub const HEADER_X: i32 = (WIDTH - HEADER_WIDTH) / 2;
 const MUSIC_PANEL_X: i32 = 18;
 const MUSIC_PANEL_WIDTH: i32 = WIDTH - 2 * MUSIC_PANEL_X;
@@ -39,16 +39,17 @@ const CLOCK_WIDTH: i32 = 96;
 const CLOCK_X: i32 = (WIDTH - CLOCK_WIDTH) / 2;
 /// The recording indicator fills the gap between the tray button and the clock.
 const RECORDING_X: i32 = TRAY_X + UTILITY_WIDTH;
-const BUTTON_WIDTH: i32 = 40;
-const PLAYER_X: i32 = MUSIC_PANEL_X + 340;
-const PLAYER_WIDTH: i32 = MUSIC_PANEL_WIDTH - 340;
+const BUTTON_WIDTH: i32 = 48;
+const PLAYER_X: i32 = MUSIC_PANEL_X + 438;
+const PLAYER_WIDTH: i32 = MUSIC_PANEL_WIDTH - 438;
 const TRANSPORT_X: i32 = PLAYER_X + (PLAYER_WIDTH - 3 * BUTTON_WIDTH) / 2;
-const SEEK_Y: i32 = 288;
-const TRANSPORT_Y: i32 = 309;
+const SEEK_Y: i32 = 360;
+const TRANSPORT_Y: i32 = 385;
+const MIX_Y: i32 = PANEL_Y + 323;
 const TAB_Y: i32 = PANEL_Y + 17;
 const TAB_START: i32 = MUSIC_LEFT - 4;
 const TAB_WIDTH: i32 = 28;
-const MUSIC_TAB_WIDTH: i32 = 72;
+const MUSIC_TAB_WIDTH: i32 = 94;
 const MUSIC_TAB_HEIGHT: i32 = 32;
 /// The song recognition button follows the tabs with a square highlight.
 const IDENTIFY_X: i32 = TAB_START + 4 * MUSIC_TAB_WIDTH;
@@ -56,13 +57,13 @@ const IDENTIFY_WIDTH: i32 = MUSIC_TAB_HEIGHT + 3;
 const SAVE_WIDTH: i32 = 55;
 const SAVE_X: i32 = PLAYER_X - SAVE_WIDTH - 12;
 const LIST_Y: i32 = PANEL_Y + 60;
-const MUSIC_BOTTOM: i32 = TRANSPORT_END + 17;
+const MUSIC_BOTTOM: i32 = TRANSPORT_END + 24;
 const TAB_END: i32 = MUSIC_BOTTOM - 3;
-const SEARCH_END: i32 = TAB_END - 22;
-const COVER_Y: i32 = PANEL_Y + 10;
-const PLAYER_TITLE_Y: i32 = PANEL_Y + 219;
-const PLAYER_ARTIST_Y: i32 = PANEL_Y + 239;
-const LYRICS_SHIFT: i32 = 174;
+const SEARCH_END: i32 = TAB_END - 38;
+const COVER_Y: i32 = PANEL_Y + 18;
+const PLAYER_TITLE_Y: i32 = COVER_Y + COVER + 13;
+const PLAYER_ARTIST_Y: i32 = PLAYER_TITLE_Y + 25;
+const LYRICS_SHIFT: i32 = 98;
 const LYRICS_LEFT: i32 = MUSIC_LEFT + 12;
 const LYRICS_WIDTH: i32 = WIDTH - 2 * LYRICS_LEFT;
 const FOLLOW_WIDTH: i32 = 76;
@@ -74,17 +75,17 @@ const INSTRUMENTAL_BREAK: f64 = 5.0;
 const LRC_LINE_DURATION: f64 = 4.0;
 const LYRICS_BREAK_HEIGHT: i32 = 54;
 const RESULTS_Y: i32 = LIST_Y + 41;
-const RESULTS_ROW: i32 = 46;
+const RESULTS_ROW: i32 = 52;
 /// How far music lists fade into their edges, which is also the scroll that fully brings in a fade.
-const MUSIC_FADE: f64 = 28.0;
-const QUEUE_ROW: i32 = 42;
-const PLAYLIST_ROW: i32 = 42;
+const MUSIC_FADE: f64 = 16.0;
+const QUEUE_ROW: i32 = 54;
+const PLAYLIST_ROW: i32 = 48;
 const TRANSPORT_END: i32 = PANEL_Y + TRANSPORT_Y + 30;
 pub const CORNER_SIZE: i32 = 20;
 pub const PANEL_WIDTH: i32 = HEADER_WIDTH - 2 * WING;
 const PANEL_X: i32 = (WIDTH - PANEL_WIDTH) / 2;
 const PANEL_Y: i32 = HEIGHT;
-const COVER: i32 = 204;
+const COVER: i32 = 238;
 
 const ROW_HEIGHT: i32 = 40;
 const VISIBLE_ROWS: usize = 6;
@@ -557,6 +558,8 @@ pub struct Model {
   pub search_cursor: usize,
   pub search_cursor_visible: bool,
   pub browser: catalog::Browser,
+  catalog_scroll: Scroll,
+  pub list_started: Option<Instant>,
   pub search_status: Option<String>,
   pub search_pending: Option<Instant>,
   pub search_revision: u64,
@@ -740,6 +743,12 @@ impl Model {
 
   pub fn lyrics_view(&self) -> bool {
     self.wide_music() && self.music_tab == MusicTab::Lyrics
+  }
+
+  pub fn list_progress(&self) -> f64 {
+    self
+      .list_started
+      .map_or(1., |start| (start.elapsed().as_secs_f64() / 0.14).min(1.))
   }
 
   pub fn music_marquee(&self, region: BarRegion) -> bool {
@@ -1749,7 +1758,7 @@ impl Model {
       [16, 8, 0].into_iter().fold(0, |rgb, shift| {
         let dark = (base >> shift) & 255;
         let light = (accent >> shift) & 255;
-        (rgb << 8) | ((dark * 5 + light) / 6)
+        (rgb << 8) | ((dark * 11 + light) / 12)
       })
     })
   }
@@ -1878,12 +1887,12 @@ impl Model {
   pub fn search_edited(&mut self) {
     self.search_row = None;
     self.search_revision = self.search_revision.wrapping_add(1);
-    self.browser = Default::default();
+    self.browser.clear_search(self.scroll);
     self.search_status = None;
     self.add_feedback = None;
     self.scroll = Scroll::default();
     self.search_pending =
-      (!self.search_query.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(250));
+      (!self.search_query.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(140));
   }
 
   pub fn music_tab_shortcut(&mut self, index: usize) -> Option<Action> {
@@ -1892,6 +1901,10 @@ impl Model {
     }
     let tab = *MUSIC_TABS.get(index)?;
     self.close_options();
+    if self.music_tab == MusicTab::Search && self.playlist_target.is_none() {
+      self.catalog_scroll = self.scroll;
+    }
+    self.list_started = Some(Instant::now());
     if tab == MusicTab::Search && self.browsing() {
       self.search_query.clear();
       self.search_cursor = 0;
@@ -1902,6 +1915,9 @@ impl Model {
     self.playlist_target = None;
     self.search_row = None;
     self.reset_music_scroll();
+    if tab == MusicTab::Search && !self.browser.rows.is_empty() {
+      self.scroll = self.catalog_scroll;
+    }
     if tab != MusicTab::Search {
       self.search_pending = None;
     }
@@ -2190,13 +2206,13 @@ impl Model {
       }
       if !self.lyrics_view()
         && self.music_status().is_none()
-        && at(PLAYER_X + 10, PANEL_Y + 253, PLAYER_WIDTH - 20, 17)
+        && at(PLAYER_X + 10, MIX_Y - 6, PLAYER_WIDTH - 20, 17)
       {
-        return Some(Action::Playback(if x < PLAYER_X + 109 {
+        return Some(Action::Playback(if x < PLAYER_X + 106 {
           Playback::Repeat
         } else {
           Playback::Volume(
-            (f64::from(x - PLAYER_X - 112) / f64::from(PLAYER_WIDTH - 132)).clamp(0., 1.),
+            (f64::from(x - PLAYER_X - 134) / f64::from(PLAYER_WIDTH - 161)).clamp(0., 1.),
           )
         }));
       }
@@ -2227,7 +2243,7 @@ impl Model {
       }
       let relative_y = y - PANEL_Y - self.player_shift();
       let controls = x - TRANSPORT_X;
-      if (TRANSPORT_Y..TRANSPORT_Y + 29).contains(&relative_y)
+      if (TRANSPORT_Y - 6..TRANSPORT_Y + 36).contains(&relative_y)
         && (0..3 * BUTTON_WIDTH).contains(&controls)
         && self.track.has_track()
       {
@@ -2237,7 +2253,7 @@ impl Model {
           rewind: index == 1 && self.track.at_end,
         });
       }
-      if (SEEK_Y - 4..SEEK_Y + 8).contains(&relative_y)
+      if (SEEK_Y - 7..SEEK_Y + 11).contains(&relative_y)
         && self.track.duration > 0.0
         && (PLAYER_X + 8..PLAYER_X + PLAYER_WIDTH - 10).contains(&x)
       {
@@ -2986,10 +3002,15 @@ fn paint_timeline(cr: &Context, model: &Model) -> cairo::Result<()> {
   if duration > 0.0 {
     let filled = (f64::from(width) * (position / duration).clamp(0.0, 1.0)).round() as i32;
     if filled > 0 {
-      let hovered = model.hovering((x, y - 4, width, 12));
+      let hovered = model.hovering((x, y - 7, width, 18));
       let radius = 2.0_f64.min(f64::from(filled) / 2.0);
       let alpha = if hovered { 1.0 } else { 0.85 };
       fill_round(cr, (x, y, filled, 4), radius, model.music_accent(), alpha)?;
+      if hovered || model.seek_preview.is_some() {
+        color(cr, model.music_accent(), 1.);
+        cr.arc(f64::from(x + filled), f64::from(y + 2), 5., 0., TAU);
+        cr.fill()?;
+      }
     }
   }
   Ok(())
@@ -3000,7 +3021,17 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
   let top = PANEL_Y + TRANSPORT_Y + model.player_shift();
   for index in 0..3 {
     let x = TRANSPORT_X + index * BUTTON_WIDTH;
-    if track.has_track() && model.hovering((x, top, BUTTON_WIDTH, 29)) {
+    let hover = model.hovering((x, top - 6, BUTTON_WIDTH, 42));
+    if index == 1 {
+      let radius = if hover { 21. } else { 19. };
+      color(
+        cr,
+        model.music_accent(),
+        if track.has_track() { 1. } else { 0.26 },
+      );
+      cr.arc(f64::from(x + BUTTON_WIDTH / 2), 20., radius, 0., TAU);
+      cr.fill()?;
+    } else if track.has_track() && hover {
       fill_round(
         cr,
         (x + 2, 6, BUTTON_WIDTH - 4, 28),
@@ -3010,9 +3041,18 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
       )?;
     }
   }
-  color(cr, TEXT, if track.has_track() { 1.0 } else { 0.4 });
   for index in 0..3 {
+    color(
+      cr,
+      if index == 1 { 0x181825 } else { TEXT },
+      if track.has_track() { 1.0 } else { 0.4 },
+    );
     let x = f64::from(TRANSPORT_X + BUTTON_WIDTH / 2 + index * BUTTON_WIDTH);
+    cr.save()?;
+    cr.translate(x, 20.);
+    let scale = if index == 1 { 1.45 } else { 1.2 };
+    cr.scale(scale, scale);
+    cr.translate(-x, -20.);
     if index == 1 && track.playing {
       cr.rectangle(x - 4.0, 15.0, 3.0, 10.0);
       cr.rectangle(x + 1.0, 15.0, 3.0, 10.0);
@@ -3027,31 +3067,25 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
       }
     }
     cr.fill()?;
+    cr.restore()?;
   }
   if model.can_remove_song() && model.hovering((PLAYER_REMOVE_X, top, TAB_WIDTH, 27)) {
     fill_round(cr, (PLAYER_REMOVE_X, 5, TAB_WIDTH, 27), 6.0, ERROR, 0.20)?;
   }
-  let trash = f64::from(PLAYER_REMOVE_X + TAB_WIDTH / 2);
-  color(
-    cr,
-    if model.can_remove_song() {
-      ERROR
-    } else {
-      0x7f849c
-    },
-    1.0,
-  );
-  cr.set_line_width(1.5);
-  cr.move_to(trash - 6.0, 16.0);
-  cr.line_to(trash + 6.0, 16.0);
-  cr.move_to(trash - 2.0, 14.0);
-  cr.line_to(trash + 2.0, 14.0);
-  cr.move_to(trash - 4.5, 18.0);
-  cr.line_to(trash - 3.5, 25.0);
-  cr.line_to(trash + 3.5, 25.0);
-  cr.line_to(trash + 4.5, 18.0);
-  cr.stroke()?;
-
+  if model.can_remove_song() {
+    let trash = f64::from(PLAYER_REMOVE_X + TAB_WIDTH / 2);
+    color(cr, ERROR, 1.);
+    cr.set_line_width(1.5);
+    cr.move_to(trash - 6.0, 16.0);
+    cr.line_to(trash + 6.0, 16.0);
+    cr.move_to(trash - 2.0, 14.0);
+    cr.line_to(trash + 2.0, 14.0);
+    cr.move_to(trash - 4.5, 18.0);
+    cr.line_to(trash - 3.5, 25.0);
+    cr.line_to(trash + 3.5, 25.0);
+    cr.line_to(trash + 4.5, 18.0);
+    cr.stroke()?;
+  }
   if !model.playlist_busy && model.hovering((PLAYER_SIGN_OUT_X, top, TAB_WIDTH, 27)) {
     fill_round(
       cr,
@@ -3137,6 +3171,17 @@ fn marquee(
     pangocairo::functions::show_layout(cr, &layout);
     return Ok(false);
   }
+  if started.is_none() {
+    label(
+      cr,
+      text,
+      rect,
+      size,
+      weight,
+      if centered { Center } else { Left },
+    );
+    return Ok(false);
+  }
   let period = f64::from(measured + 36);
   let offset = started.map_or(0.0, |time| {
     let phase = time.elapsed().as_secs_f64() % (1.0 + period / 42.0);
@@ -3216,8 +3261,10 @@ fn player_title(cr: &Context, model: &Model) -> cairo::Result<()> {
   let (x, y, width, height) = player_title_bounds(model);
   cr.save()?;
   clip(cr, (x, y, width, height));
-  let start = model.title_scroll.get().unwrap_or_else(Instant::now);
-  model.title_scroll.set(Some(start));
+  let start = model
+    .hovering((x, y, width, height))
+    .then(|| model.title_scroll.get().unwrap_or_else(Instant::now));
+  model.title_scroll.set(start);
   color(cr, TEXT, 1.0);
   model.title_animating.set(marquee(
     cr,
@@ -3227,10 +3274,10 @@ fn player_title(cr: &Context, model: &Model) -> cairo::Result<()> {
       title
     },
     (x, y, width),
-    15,
-    Semibold,
+    if model.lyrics_view() { 15 } else { 17 },
+    Bold,
     !model.lyrics_view(),
-    Some(start),
+    start,
   )?);
   cr.restore()
 }
@@ -3302,12 +3349,35 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   let width = PLAYER_X - left - 8;
   let tab = |x: i32, width: i32, active: bool| {
     let hovered = model.hovering((x, TAB_Y, width, MUSIC_TAB_HEIGHT));
-    if active || hovered {
-      let alpha = if hovered { 0.25 } else { 0.16 };
-      let rect = (x + 1, TAB_Y, width - 3, MUSIC_TAB_HEIGHT);
-      fill_round(cr, rect, 7.0, model.music_accent(), alpha)?;
+    if hovered {
+      fill_round(
+        cr,
+        (x + 2, TAB_Y, width - 4, MUSIC_TAB_HEIGHT),
+        9.,
+        model.music_accent(),
+        0.09,
+      )?;
     }
-    color(cr, if active { model.music_accent() } else { TEXT }, 1.0);
+    if active {
+      fill_round(
+        cr,
+        (x + width / 4, TAB_Y + MUSIC_TAB_HEIGHT - 1, width / 2, 3),
+        1.5,
+        model.music_accent(),
+        1.,
+      )?;
+    }
+    color(
+      cr,
+      if active {
+        model.music_accent()
+      } else if hovered {
+        TEXT
+      } else {
+        DIM
+      },
+      1.0,
+    );
     Ok::<_, cairo::Error>(())
   };
   for (index, name) in ["Library", "Queue", "Lyrics", "Search"]
@@ -3323,8 +3393,8 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     label(
       cr,
       name,
-      (x + 4, TAB_Y + 7, MUSIC_TAB_WIDTH - 8),
-      13,
+      (x + 4, TAB_Y + 5, MUSIC_TAB_WIDTH - 8),
+      14,
       Semibold,
       Center,
     );
@@ -3358,6 +3428,16 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       );
     }
     return paint_lyrics(cr, model);
+  }
+  let progress = model.list_progress();
+  if progress < 1. {
+    cr.save()?;
+    clip(
+      cr,
+      (left - 4, LIST_Y, PLAYER_X - left + 4, TAB_END - LIST_Y),
+    );
+    cr.push_group();
+    cr.translate(0., (8. * (1. - progress).powi(3)).round());
   }
   let bottom = if model.music_tab == MusicTab::Search {
     SEARCH_END
@@ -3427,18 +3507,22 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             )?;
           }
           let cover = model.small_covers.get(&list.art).and_then(Option::as_ref);
-          picture(cr, cover, left, y + 3, 30, "♪")?;
+          picture(cr, cover, left + 4, y + 4, 36, "♪")?;
           color(cr, model.music_accent(), 1.);
-          label(cr, "›", (PLAYER_X - 45, y + 5, 36), 19, Semibold, Center);
+          if hovered || selected {
+            label(cr, "▶", (PLAYER_X - 46, y + 11, 36), 14, Semibold, Center);
+          } else {
+            label(cr, "›", (PLAYER_X - 46, y + 8, 36), 19, Normal, Center);
+          }
           color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
           row_title(
             cr,
             model,
             &list.name,
-            (left + 36, y + 9, width - 72),
+            (left + 52, y + 12, width - 96),
             y,
             PLAYLIST_ROW,
-            Normal,
+            Medium,
           )
         },
       )?;
@@ -3468,18 +3552,37 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             )?;
           }
           color(cr, model.music_accent(), 1.);
-          label(cr, "…", (PLAYER_X - 40, y + 5, 32), 15, Semibold, Center);
+          label(cr, "…", (PLAYER_X - 40, y + 11, 32), 15, Semibold, Center);
+          color(cr, DIM, 1.);
+          label(
+            cr,
+            &song.artist,
+            (left + 54, y + 27, width - 146),
+            12,
+            Normal,
+            Left,
+          );
+          if song.seconds > 0 {
+            label(
+              cr,
+              &clock_text(f64::from(song.seconds)),
+              (PLAYER_X - 98, y + 17, 53),
+              12,
+              Normal,
+              Right,
+            );
+          }
           let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
-          picture(cr, cover, left, y + 2, 26, "♪")?;
+          picture(cr, cover, left + 4, y + 5, 40, "♪")?;
           color(cr, TEXT, 1.0);
           row_title(
             cr,
             model,
             &song.title,
-            (left + 32, y + 7, width - 70),
+            (left + 54, y + 6, width - 146),
             y,
             QUEUE_ROW,
-            Normal,
+            Semibold,
           )
         },
       )?;
@@ -3578,22 +3681,35 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       .iter()
       .any(|r| matches!(r, catalog::Row::Song(_)))
   {
+    for (x, w) in [(left, 94), (left + 100, 90)] {
+      fill_round(
+        cr,
+        (x, SEARCH_END + 4, w, 30),
+        15.,
+        model.music_accent(),
+        if model.hovering((x, SEARCH_END + 4, w, 30)) {
+          0.25
+        } else {
+          0.12
+        },
+      )?;
+    }
     color(cr, model.music_accent(), 1.);
     label(
       cr,
       "▶  Play all",
-      (left, SEARCH_END + 4, 96),
-      12,
+      (left, SEARCH_END + 10, 94),
+      13,
       Semibold,
-      Left,
+      Center,
     );
     label(
       cr,
       "Shuffle",
-      (left + 100, SEARCH_END + 4, 90),
-      12,
+      (left + 100, SEARCH_END + 10, 90),
+      13,
       Semibold,
-      Left,
+      Center,
     );
   } else if model.music_tab == MusicTab::Search
     && model.playlist_target.is_none()
@@ -3612,6 +3728,11 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       Semibold,
       Left,
     );
+  }
+  if progress < 1. {
+    cr.pop_group_to_source()?;
+    cr.paint_with_alpha(1. - 0.55 * (1. - progress).powi(2))?;
+    cr.restore()?;
   }
   Ok(())
 }
@@ -4068,6 +4189,15 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         song.artist.as_str()
       });
     let lyrics = model.lyrics_view();
+    if !lyrics {
+      fill_round(
+        cr,
+        (PLAYER_X, PANEL_Y + 19, 1, MUSIC_BOTTOM - PANEL_Y - 38),
+        0.5,
+        TEXT,
+        0.11,
+      )?;
+    }
     let (x, y, size) = if lyrics {
       paint_music_library(cr, model)?;
       (MUSIC_LEFT, LYRICS_FOOTER_Y + 9, 58)
@@ -4100,7 +4230,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         cr,
         artist,
         (PLAYER_X + 12, PLAYER_ARTIST_Y, PLAYER_WIDTH - 24),
-        12,
+        13,
         Normal,
         Center,
       );
@@ -4109,7 +4239,7 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         label(
           cr,
           status,
-          (PLAYER_X + 8, PANEL_Y + 255, PLAYER_WIDTH - 18),
+          (PLAYER_X + 8, MIX_Y - 5, PLAYER_WIDTH - 18),
           11,
           Normal,
           Center,
@@ -4124,24 +4254,19 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         label(
           cr,
           mode,
-          (PLAYER_X + 12, PANEL_Y + 255, 94),
+          (PLAYER_X + 12, MIX_Y - 5, 94),
           11,
           Semibold,
           Center,
         );
-        let width = PLAYER_WIDTH - 132;
-        fill_round(
-          cr,
-          (PLAYER_X + 112, PANEL_Y + 260, width, 4),
-          2.,
-          0x45475a,
-          1.,
-        )?;
+        paint_speaker(cr, f64::from(PLAYER_X + 116), f64::from(MIX_Y + 2))?;
+        let width = PLAYER_WIDTH - 161;
+        fill_round(cr, (PLAYER_X + 134, MIX_Y, width, 4), 2., 0x45475a, 1.)?;
         fill_round(
           cr,
           (
-            PLAYER_X + 112,
-            PANEL_Y + 260,
+            PLAYER_X + 134,
+            MIX_Y,
             (model.track.volume * f64::from(width)) as i32,
             4,
           ),

@@ -392,6 +392,7 @@ fn run() -> Result<()> {
                 if let Err(e) = result {
                   state.playlist_error = Some(e);
                 } else {
+                  state.browser.invalidate();
                   state.reload_catalog();
                 }
                 drop(state);
@@ -414,6 +415,9 @@ fn run() -> Result<()> {
               move |display, result| {
                 let mut state = display.model.borrow_mut();
                 state.adding_song = false;
+                if result.is_ok() {
+                  state.browser.invalidate();
+                }
                 if !state.signed_in {
                   return;
                 }
@@ -1098,12 +1102,9 @@ pub(crate) fn background<S: 'static, T: Send + 'static>(
   done: impl FnOnce(Rc<S>, T) + 'static,
 ) {
   let owner = owner.clone();
-  let (send, receive) = async_channel::bounded(1);
-  thread::spawn(move || {
-    let _ = send.send_blocking(work());
-  });
+  let job = gio::spawn_blocking(work);
   MainContext::default().spawn_local(async move {
-    if let Ok(value) = receive.recv().await {
+    if let Ok(value) = job.await {
       done(owner, value);
     }
   });
@@ -1133,6 +1134,7 @@ impl Display {
     state.search_query.clear();
     state.search_cursor = 0;
     state.search_edited();
+    state.browser.invalidate();
     state.lyrics_id.clear();
     state.set_lyrics(Default::default());
     state.lyrics_status = None;
@@ -1448,6 +1450,9 @@ fn fetch_small_covers(display: &Rc<Display>) {
         state.browser.loading = false;
         match result {
           Ok(page) => {
+            if state.browser.rows.is_empty() {
+              state.list_started = Some(Instant::now());
+            }
             state.browser.append(page);
             if state.browser.rows.is_empty() {
               state.search_status = Some("No music found".into());
@@ -1467,7 +1472,7 @@ fn fetch_small_covers(display: &Rc<Display>) {
     .filter(|url| !url.is_empty())
     .map(str::to_owned)
     .collect();
-  if state.small_covers.len() + covers.len() > 48 {
+  if state.small_covers.len() + covers.len() > 128 {
     state.small_covers.retain(|url, _| covers.contains(url));
   }
   for url in covers {
@@ -1484,8 +1489,17 @@ fn fetch_small_covers(display: &Rc<Display>) {
           && cover.is_none()
         {
           *cover = art.and_then(ui::image);
-          drop(state);
-          display.refresh();
+          if state.wide_music()
+            && !state.lyrics_view()
+            && state.visible_cover_urls().contains(&url.as_str())
+          {
+            drop(state);
+            display
+              .desktop
+              .borrow_mut()
+              .repaint_bar(ui::BarRegion::MusicList);
+            display.draw(false);
+          }
         }
       },
     );
