@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use audio::{Device, Route};
+use audio::{Device, LevelChange, MusicChannel, Route};
 use gio::glib::{self, ControlFlow, IOCondition, MainContext, MainLoop, prelude::ToVariant};
 use rustix::process::Signal;
 use services::Services;
@@ -518,7 +518,7 @@ fn run() -> Result<()> {
             queue_volume(display, AudioChange::Slider(target, value));
           }
           Action::ToggleMic => {
-            display.update(|state| {
+            let send = display.update(|state| {
               state.mic_route = !state.mic_route;
               state.mic_pending = state.mic_route;
               state.mic_revision = state.mic_revision.wrapping_add(1);
@@ -527,7 +527,11 @@ fn run() -> Result<()> {
                 enabled: state.mic_route,
                 revision: state.mic_revision,
               });
+              state.music_levels[MusicChannel::Send as usize].filter(|_| state.mic_route)
             });
+            if let Some((node, _)) = send {
+              queue_volume(display, AudioChange::UnmuteSend(node));
+            }
           }
           Action::OpenMusic | Action::SignIn => {
             open_music(display, matches!(action, Action::SignIn))
@@ -991,7 +995,7 @@ fn write_volume(display: &Rc<Display>) {
   let target = change.target();
   let value = match change {
     AudioChange::Slider(_, value) => value,
-    AudioChange::OutputStep(_) => None,
+    AudioChange::OutputStep(_) | AudioChange::UnmuteSend(_) => None,
   };
   let group = match target {
     Slider::Stream(id) | Slider::Music(id) => state
@@ -1008,7 +1012,12 @@ fn write_volume(display: &Rc<Display>) {
     move || match (target, change) {
       (_, AudioChange::OutputStep(step)) => audio::step_output(step).map(Some),
       (Slider::Device(device), _) => audio::set(device, value).map(Some),
-      (Slider::MusicLevel(channel, node), _) => audio::set_music(channel, node, value).map(Some),
+      (_, AudioChange::UnmuteSend(node)) => {
+        audio::set_music(MusicChannel::Send, node, LevelChange::Unmute).map(Some)
+      }
+      (Slider::MusicLevel(channel, node), _) => {
+        audio::set_music(channel, node, LevelChange::Slider(value)).map(Some)
+      }
       (Slider::Stream(_) | Slider::Music(_), _) => {
         let Some((members, muted)) = group else {
           return Ok(None);

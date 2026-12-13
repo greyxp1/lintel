@@ -209,16 +209,21 @@ fn get_target(target: &str) -> io::Result<Volume> {
 }
 
 pub fn set(device: Device, value: Option<u8>) -> io::Result<Volume> {
-  set_target(device.target(), value)
+  set_target(device.target(), LevelChange::Slider(value))
 }
 
-fn set_target(target: &str, value: Option<u8>) -> io::Result<Volume> {
+pub enum LevelChange {
+  Slider(Option<u8>),
+  Unmute,
+}
+
+fn set_target(target: &str, change: LevelChange) -> io::Result<Volume> {
   let mut command = Command::new("wpctl");
-  if let Some(value) = value {
-    command.args(["set-volume", target, &format!("{value}%")]);
-  } else {
-    command.args(["set-mute", target, "toggle"]);
-  }
+  match change {
+    LevelChange::Slider(Some(value)) => command.args(["set-volume", target, &format!("{value}%")]),
+    LevelChange::Slider(None) => command.args(["set-mute", target, "toggle"]),
+    LevelChange::Unmute => command.args(["set-mute", target, "0"]),
+  };
   if !command.status()?.success() {
     return Err(io::Error::other("Could not set audio volume"));
   }
@@ -262,9 +267,9 @@ fn saved_music() -> std::sync::MutexGuard<'static, SavedMusic> {
     .unwrap()
 }
 
-pub fn set_music(channel: MusicChannel, node: u64, value: Option<u8>) -> io::Result<Volume> {
+pub fn set_music(channel: MusicChannel, node: u64, change: LevelChange) -> io::Result<Volume> {
   let mut saved = saved_music();
-  let volume = set_target(&node.to_string(), value)?;
+  let volume = set_target(&node.to_string(), change)?;
   saved.set(channel, volume);
   saved.save()?;
   Ok(volume)
@@ -289,7 +294,7 @@ pub fn music_levels(objects: &[Value]) -> [Option<(u64, Volume)>; 2] {
     if let Some(wanted) = saved.levels[channel as usize] {
       let target = node.to_string();
       if wanted.percent != volume.percent
-        && let Ok(updated) = set_target(&target, Some(wanted.percent))
+        && let Ok(updated) = set_target(&target, LevelChange::Slider(Some(wanted.percent)))
       {
         volume = updated;
       }

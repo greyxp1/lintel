@@ -482,12 +482,14 @@ impl Slider {
 pub enum AudioChange {
   Slider(Slider, Option<u8>),
   OutputStep(i32),
+  UnmuteSend(u64),
 }
 
 impl AudioChange {
   pub fn target(self) -> Slider {
     match self {
       Self::Slider(target, _) => target,
+      Self::UnmuteSend(node) => Slider::MusicLevel(MusicChannel::Send, node),
       Self::OutputStep(_) => Slider::Device(Device::Output),
     }
   }
