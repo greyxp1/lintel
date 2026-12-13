@@ -1,3 +1,4 @@
+pub mod catalog;
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -240,7 +241,7 @@ impl Client {
           headers.push(format!("{name}: {value}"));
         }
       }
-    } else {
+    } else if self.auth.is_object() {
       headers.push(format!(
         "Authorization: {}",
         string(&self.auth["Authorization"])
@@ -252,7 +253,9 @@ impl Client {
       Some(&serde_json::to_vec(&body)?),
       30,
     )?;
-    if find(&reply["responseContext"], "loggedOut") == Some(&Value::Bool(true)) {
+    if self.auth.is_object()
+      && find(&reply["responseContext"], "loggedOut") == Some(&Value::Bool(true))
+    {
       return Err(EXPIRED.into());
     }
     Ok(reply)

@@ -1,18 +1,14 @@
-mod audio;
 mod calendar;
 mod github;
 mod inbox;
 mod line;
 mod mail;
-mod media;
 mod picker;
 mod pinentry;
-mod process;
 mod recognition;
 mod recording;
 mod scroll;
 mod services;
-mod state;
 mod ui;
 mod wayland;
 
@@ -31,12 +27,13 @@ use services::Services;
 use ui::{Action, AudioChange, Model, MusicTab, Panel, Slider};
 use wayland::Desktop;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use lintel::{Result, audio, media, process, state};
 
 const HELP: &str = "Wayland desktop shell
 
 Usage: lintel [OPTIONS]
        lintel player [COMMAND]
+       lintel music open
        lintel music [LIBRARY ARGUMENTS]
        lintel toggle-bar
        lintel toggle-audio
@@ -63,6 +60,12 @@ fn main() -> ExitCode {
   }
 }
 
+fn music_window() -> Result<std::process::Command> {
+  Ok(std::process::Command::new(
+    std::env::current_exe()?.with_file_name("lintel-music"),
+  ))
+}
+
 fn run() -> Result<()> {
   if std::env::args_os()
     .next()
@@ -72,7 +75,12 @@ fn run() -> Result<()> {
   }
   let mut args = std::env::args().skip(1).peekable();
   if args.peek().is_some_and(|arg| arg == "music") {
-    return media::cli(args.skip(1).collect());
+    let args = args.skip(1).collect::<Vec<_>>();
+    if args == ["open"] {
+      use std::os::unix::process::CommandExt;
+      return Err(music_window()?.exec().into());
+    }
+    return media::cli(args);
   }
   if args.peek().is_some_and(|arg| arg == "player") {
     return media::player_cli(args.skip(1).collect());
@@ -205,7 +213,24 @@ fn run() -> Result<()> {
   });
 
   let tracks = media::subscribe_tracks();
-  media::register()?;
+  let music = display.clone();
+  media::register(move |account| {
+    music.update(|state| {
+      if account {
+        state.library_revision = state.library_revision.wrapping_add(1);
+        state.library_refreshing = false;
+        if let Some(lists) = media::cached_library() {
+          state.set_library(&music.pinned, lists);
+        } else if !media::signed_in() {
+          music.signed_out(state);
+        }
+      } else if state.selected_playlist.is_some() {
+        state.remember_playlist();
+        state.set_playlist(None);
+        state.invalidate_playlist_sync();
+      }
+    });
+  })?;
   MainContext::default().spawn_local(watch_tracks(tracks, display.clone(), router.clone()));
 
   let bar_display = display.clone();
@@ -466,6 +491,13 @@ fn run() -> Result<()> {
               });
             });
           }
+          Action::MusicWindow => {
+            thread::spawn(|| {
+              if let Err(error) = music_window().and_then(|mut cmd| Ok(cmd.status()?)) {
+                eprintln!("Opening music: {error}");
+              }
+            });
+          }
           Action::OpenMusic | Action::SignIn => {
             let sign_in = matches!(action, Action::SignIn);
             let use_cache = !sign_in && !display.model.borrow().library_checked;
@@ -573,23 +605,7 @@ fn run() -> Result<()> {
                 state.playlist_busy = false;
                 state.playlist_error = result.err();
                 if state.playlist_error.is_none() {
-                  state.signed_in = false;
-                  state.reconnect = false;
-                  state.library_loaded = None;
-                  state.set_playlist(None);
-                  state.playlist_bookmarks.clear();
-                  state.playlists = display.pinned.clone();
-                  state.small_covers.clear();
-                  state.large_cover = None;
-                  state.starting_song = None;
-                  state.search_query.clear();
-                  state.search_cursor = 0;
-                  state.search_edited();
-                  state.lyrics_id.clear();
-                  state.set_lyrics(Default::default());
-                  state.lyrics_status = None;
-                  state.invalidate_playlist_sync();
-                  media::control("pause", false);
+                  display.signed_out(state);
                 }
               });
             });
@@ -1171,6 +1187,26 @@ struct Display {
 }
 
 impl Display {
+  fn signed_out(&self, state: &mut Model) {
+    state.signed_in = false;
+    state.reconnect = false;
+    state.library_loaded = None;
+    state.set_playlist(None);
+    state.playlist_bookmarks.clear();
+    state.playlists = self.pinned.clone();
+    state.small_covers.clear();
+    state.large_cover = None;
+    state.starting_song = None;
+    state.search_query.clear();
+    state.search_cursor = 0;
+    state.search_edited();
+    state.lyrics_id.clear();
+    state.set_lyrics(Default::default());
+    state.lyrics_status = None;
+    state.invalidate_playlist_sync();
+    media::control("pause", false);
+  }
+
   fn refresh(self: &Rc<Self>) {
     self.draw(true);
   }

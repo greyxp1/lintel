@@ -66,6 +66,30 @@ impl Session {
   }
 }
 
+#[derive(Serialize, Deserialize, Default)]
+pub struct Snapshot {
+  pub songs: Vec<Song>,
+  pub index: usize,
+  pub playing: bool,
+  pub position: f64,
+  pub duration: f64,
+  pub volume: f64,
+  pub repeat: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum WindowCommand {
+  AccountChanged,
+  Get,
+  Control(String),
+  Play(Vec<Song>, usize, bool),
+  Append(Song),
+  Jump(usize, String),
+  Seek(f64),
+  Volume(f64),
+  Repeat,
+}
+
 pub(super) struct Player {
   session: Session,
   pub track: Track,
@@ -298,6 +322,68 @@ impl Player {
     true
   }
 
+  pub fn window(&mut self, action: WindowCommand) -> Result<String> {
+    use WindowCommand::*;
+    match action {
+      AccountChanged => {}
+      Get => {
+        return Ok(serde_json::to_string(&Snapshot {
+          songs: self.session.songs.clone(),
+          index: self.session.index,
+          playing: self.track.playing,
+          position: self.track.elapsed(),
+          duration: self.track.duration,
+          volume: self.volume(),
+          repeat: self.repeat().into(),
+        })?);
+      }
+      Control(cmd) => self.command(&cmd)?,
+      Play(mut songs, index, shuffle) => {
+        if index >= songs.len() {
+          return Err("Missing track".into());
+        }
+        if shuffle {
+          super::shuffle(&mut songs)?;
+        }
+        self.start(songs, index, 0., shuffle);
+      }
+      Append(song) => {
+        self.session.songs.push(song);
+        self.queue();
+        self.publish();
+        self.save();
+      }
+      Jump(index, id) => {
+        if self.session.songs.get(index).is_none_or(|s| s.id != id) {
+          return Err("The playback queue changed".into());
+        }
+        self.session.index = index;
+        self.track.playing = true;
+        self.restart(0.);
+      }
+      Seek(at) => self.seek(at),
+      Volume(value) => self.set_volume(value),
+      Repeat => {
+        self.set_repeat(match self.repeat() {
+          "None" => "Playlist",
+          "Playlist" => "Track",
+          _ => "None",
+        });
+      }
+    }
+    Ok(String::new())
+  }
+
+  fn start(&mut self, songs: Vec<Song>, index: usize, position: f64, shuffled: bool) {
+    self.failures = 0;
+    self.session.songs = songs;
+    self.session.index = index;
+    self.session.shuffled = shuffled;
+    self.queue();
+    self.track.playing = true;
+    self.restart(position);
+  }
+
   pub fn status(&self) -> Value {
     let t = &self.track;
     let status = if !t.has_track() {
@@ -337,6 +423,10 @@ fn play(generation: u64, id: &str, position: f64, cached: Option<Arc<Stream>>) -
     }
     p.current = Some((id.into(), stream.clone()));
     p.track.duration = duration;
+    let index = p.session.index;
+    if p.session.songs[index].seconds == 0 {
+      p.session.songs[index].seconds = duration.round() as i32;
+    }
   }
   let mut first = true;
   let mut prefetch = false;
@@ -393,14 +483,7 @@ pub fn shutdown() {
 }
 
 pub(super) fn start(songs: Vec<Song>, index: usize, position: f64, shuffled: bool) {
-  let mut p = player();
-  p.failures = 0;
-  p.session.songs = songs;
-  p.session.index = index;
-  p.session.shuffled = shuffled;
-  p.queue();
-  p.track.playing = true;
-  p.restart(position);
+  player().start(songs, index, position, shuffled);
 }
 
 pub fn play_result(song: Song) -> Result<()> {

@@ -1,0 +1,39 @@
+window { background: #14141b; color: #eeedf6; font-family: sans-serif; font-size: 14px; }
+button, entry { background: none; border: 0; box-shadow: none; text-shadow: none; color: inherit; border-radius: 10px; padding: 7px 10px; }
+button:hover, button:checked, .secondary { background: #2b2a37; }
+button:disabled { opacity: .38; }
+button:focus-visible { outline: 2px solid #cba6f7; }
+button.current { background: #373046; color: #ddc3ff; }
+button.accent { background: #cba6f7; color: #22192e; font-weight: bold; padding: 8px 17px; border-radius: 22px; }
+button.accent:hover { background: #debeff; }
+.side { background: #1b1b25; padding: 18px 14px; }
+.side button { padding: 10px 13px; }
+.brand { margin: 0 14px 20px; color: #d8b9ff; }
+.brand image { -gtk-icon-size: 22px; }
+.top { padding: 20px 26px 10px; }
+.top entry { background: #252530; padding: 9px 16px; margin: 0 10px; border-radius: 24px; }
+.body { padding: 10px 30px 30px; }
+.heading { font-size: 32px; font-weight: 800; margin: 4px 0 12px; }
+.section { font-size: 20px; font-weight: 700; margin: 12px 0 6px; }
+.brand .section { margin: 0; }
+.kicker { margin: 18px 12px 6px; color: #a29cad; font-weight: bold; font-size: 13px; }
+.title, .nav { font-weight: 600; }
+.muted, .clock, .status { color: #b0aebe; font-size: 13px; }
+.status { padding: 10px 30px; }
+.clock { font-feature-settings: "tnum"; }
+.cover { border-radius: 7px; background: #353344; }
+flowboxchild { padding: 0; }
+flowboxchild button { padding: 8px; }
+flowboxchild .cover { margin-bottom: 5px; border-radius: 12px; }
+.artist { border-radius: 100%; }
+.player { padding: 12px 16px; background: #20202b; border-top: 1px solid #333242; }
+.player button { padding: 6px; }
+.player button.accent { min-width: 32px; min-height: 32px; }
+scale { padding: 5px; }
+scale trough, scale highlight, scale fill, scale slider { padding: 0; margin: 0; min-width: 0; min-height: 0; border: 0; box-shadow: none; }
+scale trough { background: #484758; min-height: 5px; border-radius: 6px; }
+scale highlight, scale slider { background: #d0aff8; border-radius: 8px; }
+scale slider { min-width: 12px; min-height: 12px; margin: -4px; }
+.lyric { font-size: 22px; font-weight: bold; }
+.hero { background: #252331; padding: 18px; border-radius: 16px; margin-bottom: 12px; }
+.hero .heading { margin: 0; }

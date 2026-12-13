@@ -15,9 +15,12 @@ use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
 pub use lyrics::lyrics;
-pub use mpris::{notify, player_cli, register};
-pub use player::{control, move_queue, play_result, seek, shutdown, subscribe_tracks};
+pub use mpris::{notify, player_cli, register, watch_player, window_call};
+pub use player::{
+  Snapshot, WindowCommand, control, move_queue, play_result, seek, shutdown, subscribe_tracks,
+};
 pub use youtube::{add_song, cli, logout, playlists, search, sign_in};
+pub use youtube::{catalog, signed_in};
 
 use crate::Result as MediaResult;
 use crate::state;
@@ -82,7 +85,7 @@ pub struct Art {
   pub height: i32,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Song {
   #[serde(rename = "ID", alias = "id")]
@@ -228,7 +231,7 @@ impl PreparedPlaylist {
   }
 }
 
-fn shuffle(ids: &mut [String]) -> MediaResult<()> {
+fn shuffle<T>(ids: &mut [T]) -> MediaResult<()> {
   for i in (1..ids.len()).rev() {
     ids.swap(
       i,

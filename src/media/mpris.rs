@@ -48,6 +48,7 @@ const XML: &str = r#"<node>
 <property name="CanSeek" type="b" access="read"/>
 </interface>
 <interface name="org.lintel.Player">
+<method name="Window"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
 <method name="Command"><arg type="as" direction="in"/><arg type="s" direction="out"/></method>
 </interface></node>"#;
 
@@ -111,23 +112,37 @@ fn property(p: &Player, key: &str) -> Variant {
   }
 }
 
-pub fn register() -> Result<()> {
+pub fn register(changed: impl Fn(bool) + Clone + 'static) -> Result<()> {
   let bus = gio::bus_get_sync(gio::BusType::Session, None::<&Cancellable>)?;
   let node = DBusNodeInfo::for_xml(XML)?;
   for name in [ROOT, PLAYER, CLI] {
     let interface = node.lookup_interface(name).unwrap();
+    let changed = changed.clone();
     bus
       .register_object(PATH, &interface)
-      .method_call(|_, _, _, _, method, args, invocation| {
+      .method_call(move |_, _, _, _, method, args, invocation| {
+        if method == "Window" {
+          use super::WindowCommand::*;
+          let reply = serde_json::from_str(&args.child_get::<String>(0))
+            .map_err(Into::into)
+            .and_then(|request| {
+              let account = matches!(request, AccountChanged);
+              let reset = matches!(request, Play(..) | Append(_));
+              let response = player().window(request)?;
+              if account || reset {
+                changed(account);
+              }
+              Ok(response)
+            });
+          return respond(invocation, reply);
+        }
         let mut p = player();
         match method {
           "Command" => {
-            let args = args.child_get::<Vec<String>>(0);
-            match command(&mut p, &args) {
-              Ok(s) => invocation.return_value(Some(&(s,).to_variant())),
-              Err(e) => invocation.return_dbus_error("org.lintel.Error", &e.to_string()),
-            }
-            return;
+            return respond(
+              invocation,
+              command(&mut p, &args.child_get::<Vec<String>>(0)),
+            );
           }
           "Seek" => {
             let position = p.track.elapsed() + args.child_get::<i64>(0) as f64 / 1e6;
@@ -211,6 +226,13 @@ pub fn notify(old: &Track, new: &Track) {
   }
 }
 
+fn respond(invocation: gio::DBusMethodInvocation, reply: Result<String>) {
+  match reply {
+    Ok(s) => invocation.return_value(Some(&(s,).to_variant())),
+    Err(e) => invocation.return_dbus_error("org.lintel.Error", &e.to_string()),
+  }
+}
+
 fn command(p: &mut Player, args: &[String]) -> Result<String> {
   let args: Vec<_> = args.iter().map(String::as_str).collect();
   match args.as_slice() {
@@ -289,4 +311,38 @@ Prefix a value with + or - for a relative change."
     println!("{text}");
   }
   Ok(())
+}
+
+pub async fn window_call(
+  bus: &gio::DBusConnection,
+  request: super::WindowCommand,
+) -> Result<String> {
+  let reply = bus
+    .call_future(
+      Some("org.lintel.Shell"),
+      PATH,
+      CLI,
+      "Window",
+      Some(&(serde_json::to_string(&request)?,).to_variant()),
+      None,
+      DBusCallFlags::NO_AUTO_START,
+      3000,
+    )
+    .await?;
+  Ok(reply.child_get(0))
+}
+
+pub fn watch_player(
+  bus: &gio::DBusConnection,
+  changed: impl Fn() + 'static,
+) -> gio::SignalSubscription {
+  bus.subscribe_to_signal(
+    Some("org.lintel.Shell"),
+    Some("org.freedesktop.DBus.Properties"),
+    Some("PropertiesChanged"),
+    Some(PATH),
+    Some(PLAYER),
+    gio::DBusSignalFlags::NONE,
+    move |_| changed(),
+  )
 }

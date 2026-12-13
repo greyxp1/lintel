@@ -406,6 +406,7 @@ pub enum Action {
     rewind: bool,
   },
   OpenMusic,
+  MusicWindow,
   SmallCovers,
   OpenAudio,
   Seek(f64),
@@ -2035,7 +2036,8 @@ impl Model {
         return Some(Action::ToggleDoNotDisturb);
       }
       if right && panel == Panel::Music {
-        return None;
+        self.dismiss_bar();
+        return Some(Action::MusicWindow);
       }
       if self.panel == panel {
         self.select(Panel::None);
