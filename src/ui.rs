@@ -75,11 +75,17 @@ const INSTRUMENTAL_BREAK: f64 = 5.0;
 const LRC_LINE_DURATION: f64 = 4.0;
 const LYRICS_BREAK_HEIGHT: i32 = 54;
 const RESULTS_Y: i32 = LIST_Y + 41;
-const RESULTS_ROW: i32 = 52;
+/// Music lists share one row pitch, and each row's highlight insets its cover evenly.
+const LIST_ROW: i32 = 52;
+const ROW_INSET: i32 = 4;
+const ROW_COVER: i32 = LIST_ROW - 4 - 2 * ROW_INSET;
+const ROW_TEXT_X: i32 = MUSIC_LEFT + ROW_COVER + 10;
+/// The top of a row's title when it has a detail line below, or when it stands alone.
+const ROW_TITLE_Y: i32 = 7;
+const ROW_DETAIL_Y: i32 = 26;
+const ROW_SINGLE_Y: i32 = 15;
 /// How far music lists fade into their edges, which is also the scroll that fully brings in a fade.
 const MUSIC_FADE: f64 = 16.0;
-const QUEUE_ROW: i32 = 54;
-const PLAYLIST_ROW: i32 = 48;
 const TRANSPORT_END: i32 = PANEL_Y + TRANSPORT_Y + 30;
 pub const CORNER_SIZE: i32 = 20;
 pub const PANEL_WIDTH: i32 = HEADER_WIDTH - 2 * WING;
@@ -1306,9 +1312,8 @@ impl Model {
     match self.panel {
       Panel::Time => (AGENDA_ROW, AGENDA_Y, AGENDA_ROWS as i32 * AGENDA_ROW),
       Panel::Music => match self.music_tab {
-        MusicTab::Playlists => (PLAYLIST_ROW, LIST_Y, TAB_END - LIST_Y),
-        MusicTab::Queue => (QUEUE_ROW, LIST_Y, TAB_END - LIST_Y),
-        MusicTab::Search | MusicTab::Lyrics => (RESULTS_ROW, RESULTS_Y, SEARCH_END - RESULTS_Y),
+        MusicTab::Playlists | MusicTab::Queue => (LIST_ROW, LIST_Y, TAB_END - LIST_Y),
+        MusicTab::Search | MusicTab::Lyrics => (LIST_ROW, RESULTS_Y, SEARCH_END - RESULTS_Y),
       },
       Panel::Audio => (ROW_HEIGHT, PANEL_Y + self.app_audio_y(), rows),
       Panel::Tray => (ROW_HEIGHT, TRAY_TOP, rows),
@@ -1999,7 +2004,7 @@ impl Model {
     // The click lands on the row where the scroll is heading.
     let target = self.scroll.target(self.list_max());
     self.scroll = Scroll::at(target);
-    let y = RESULTS_Y + (row as f64 * f64::from(RESULTS_ROW) - target).round() as i32 + 12;
+    let y = RESULTS_Y + (row as f64 * f64::from(LIST_ROW) - target).round() as i32 + 12;
     let x = if add && self.playlist_target.is_none() {
       SAVE_X + 4
     } else {
@@ -2022,7 +2027,7 @@ impl Model {
       let end = self.track.queue.len().saturating_sub(1);
       if start <= end {
         let y = f64::from(y.clamp(LIST_Y, TAB_END - 1) - LIST_Y) + offset;
-        let next = ((y / f64::from(QUEUE_ROW)) as usize).clamp(start, end);
+        let next = ((y / f64::from(LIST_ROW)) as usize).clamp(start, end);
         return std::mem::replace(&mut drag.to, next) != next;
       }
     }
@@ -3208,16 +3213,32 @@ fn marquee(
   Ok(started.is_some())
 }
 
+/// A music list row's highlight.
+fn row_rect(y: i32) -> (i32, i32, i32, i32) {
+  (
+    MUSIC_LEFT - ROW_INSET,
+    y,
+    PLAYER_X - 8 - MUSIC_LEFT + ROW_INSET,
+    LIST_ROW - 4,
+  )
+}
+
+const ROW_RADIUS: f64 = 6.0 + ROW_INSET as f64;
+
+fn row_cover(cr: &Context, model: &Model, art: &str, y: i32) -> cairo::Result<()> {
+  let cover = model.small_covers.get(art).and_then(Option::as_ref);
+  picture(cr, cover, MUSIC_LEFT, y + ROW_INSET, ROW_COVER, "♪")
+}
+
 fn row_title(
   cr: &Context,
   model: &Model,
   title: &str,
   rect: (i32, i32, i32),
   row_top: i32,
-  row_height: i32,
   weight: Weight,
 ) -> cairo::Result<()> {
-  let hovered = model.hovering((MUSIC_LEFT - 4, row_top, PLAYER_X - MUSIC_LEFT, row_height));
+  let hovered = model.hovering((MUSIC_LEFT - 4, row_top, PLAYER_X - MUSIC_LEFT, LIST_ROW));
   let started = hovered.then(|| {
     let key = (row_top - LIST_Y).max(0) as usize;
     let start = model
@@ -3459,9 +3480,8 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     label(cr, text, (left, y + 7, width), size, Normal, Left);
   };
   let search_highlight = |row, y| -> cairo::Result<()> {
-    let rect = (left - 4, y, width + 4, RESULTS_ROW - 2);
-    if model.search_row == Some(row) || model.hovering(rect) {
-      fill_round(cr, rect, 6.0, model.music_accent(), 0.17)?;
+    if model.search_row == Some(row) || model.hovering(row_rect(y)) {
+      fill_round(cr, row_rect(y), ROW_RADIUS, model.music_accent(), 0.17)?;
     }
     Ok(())
   };
@@ -3493,33 +3513,44 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             },
             |loading| loading == &list.id,
           );
-          let rect = (left - 4, y, width + 4, PLAYLIST_ROW - 3);
-          let hovered = model.hovering(rect);
+          let hovered = model.hovering(row_rect(y));
           if selected || hovered {
             fill_round(
               cr,
-              rect,
-              7.0,
+              row_rect(y),
+              ROW_RADIUS,
               model.music_accent(),
               if hovered { 0.23 } else { 0.16 },
             )?;
           }
-          let cover = model.small_covers.get(&list.art).and_then(Option::as_ref);
-          picture(cr, cover, left + 4, y + 4, 36, "♪")?;
+          row_cover(cr, model, &list.art, y)?;
           color(cr, model.music_accent(), 1.);
           if hovered || selected {
-            label(cr, "▶", (PLAYER_X - 46, y + 11, 36), 14, Semibold, Center);
+            label_middle(
+              cr,
+              "▶",
+              (PLAYER_X - 46, y, 36, LIST_ROW - 4),
+              14,
+              Semibold,
+              Center,
+            );
           } else {
-            label(cr, "›", (PLAYER_X - 46, y + 8, 36), 19, Normal, Center);
+            label_middle(
+              cr,
+              "›",
+              (PLAYER_X - 46, y, 36, LIST_ROW - 4),
+              19,
+              Normal,
+              Center,
+            );
           }
           color(cr, if selected { model.music_accent() } else { TEXT }, 1.0);
           row_title(
             cr,
             model,
             &list.name,
-            (left + 52, y + 12, width - 96),
+            (ROW_TEXT_X, y + ROW_SINGLE_Y, PLAYER_X - ROW_TEXT_X - 52),
             y,
-            PLAYLIST_ROW,
             Medium,
           )
         },
@@ -3539,47 +3570,52 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
             .queue_drag
             .as_ref()
             .is_some_and(|drag| drag.from == index);
-          let rect = (left - 4, y, width + 4, QUEUE_ROW - 2);
-          if dragged || index == model.track.queue_index || model.hovering(rect) {
+          if dragged || index == model.track.queue_index || model.hovering(row_rect(y)) {
             fill_round(
               cr,
-              rect,
-              6.0,
+              row_rect(y),
+              ROW_RADIUS,
               model.music_accent(),
               if dragged { 0.29 } else { 0.17 },
             )?;
           }
           color(cr, model.music_accent(), 1.);
-          label(cr, "…", (PLAYER_X - 40, y + 11, 32), 15, Semibold, Center);
+          label_middle(
+            cr,
+            "…",
+            (PLAYER_X - 40, y, 32, LIST_ROW - 4),
+            15,
+            Semibold,
+            Center,
+          );
+          let text_width = PLAYER_X - ROW_TEXT_X - 104;
           color(cr, DIM, 1.);
           label(
             cr,
             &song.artist,
-            (left + 54, y + 27, width - 146),
+            (ROW_TEXT_X, y + ROW_DETAIL_Y, text_width),
             12,
             Normal,
             Left,
           );
           if song.seconds > 0 {
-            label(
+            label_middle(
               cr,
               &clock_text(f64::from(song.seconds)),
-              (PLAYER_X - 98, y + 17, 53),
+              (PLAYER_X - 98, y, 53, LIST_ROW - 4),
               12,
               Normal,
               Right,
             );
           }
-          let cover = model.small_covers.get(&song.art).and_then(Option::as_ref);
-          picture(cr, cover, left + 4, y + 5, 40, "♪")?;
+          row_cover(cr, model, &song.art, y)?;
           color(cr, TEXT, 1.0);
           row_title(
             cr,
             model,
             &song.title,
-            (left + 54, y + 6, width - 146),
+            (ROW_TEXT_X, y + ROW_TITLE_Y, text_width),
             y,
-            QUEUE_ROW,
             Semibold,
           )
         },
@@ -3621,19 +3657,12 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
         model.playlist_targets(),
         |row, y, list| {
           search_highlight(row, y)?;
-          picture(
-            cr,
-            model.small_covers.get(&list.art).and_then(Option::as_ref),
-            left,
-            y + 3,
-            28,
-            "♪",
-          )?;
+          row_cover(cr, model, &list.art, y)?;
           color(cr, TEXT, 1.0);
           label(
             cr,
             &list.name,
-            (left + 38, y + 7, width - 38),
+            (ROW_TEXT_X, y + ROW_SINGLE_Y, PLAYER_X - ROW_TEXT_X - 8),
             14,
             Normal,
             Left,

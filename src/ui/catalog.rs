@@ -307,12 +307,12 @@ impl Model {
         self.close_options();
         return Some(Action::SmallCovers);
       }
-      if (y - RESULTS_Y) % RESULTS_ROW >= 30 {
+      if (y - RESULTS_Y) % LIST_ROW >= 30 {
         return None;
       }
       let (action, _) = self
         .track_actions(&song, tab)
-        .nth(((y - RESULTS_Y) / RESULTS_ROW) as usize)?;
+        .nth(((y - RESULTS_Y) / LIST_ROW) as usize)?;
       self.close_options();
       return match action {
         0 => {
@@ -441,7 +441,7 @@ pub(super) fn paint(cr: &Context, m: &Model, clip: (i32, i32, i32, i32)) -> cair
       Left,
     );
     for (i, (_, name)) in m.track_actions(song, *tab).enumerate() {
-      button(name, left, RESULTS_Y + i as i32 * RESULTS_ROW, width)?;
+      button(name, left, RESULTS_Y + i as i32 * LIST_ROW, width)?;
     }
     return Ok(());
   }
@@ -481,41 +481,33 @@ pub(super) fn paint(cr: &Context, m: &Model, clip: (i32, i32, i32, i32)) -> cair
       Row::Song(s) => (&s.title, &s.artist, false),
       Row::Link(l) => (&l.name, &l.subtitle, true),
     };
-    let rect = (left - 4, y, width + 4, RESULTS_ROW - 2);
-    if m.search_row == Some(row) || m.hovering(rect) {
-      fill_round(cr, rect, 6., m.music_accent(), 0.17)?;
+    if m.search_row == Some(row) || m.hovering(row_rect(y)) {
+      fill_round(cr, row_rect(y), ROW_RADIUS, m.music_accent(), 0.17)?;
     }
-    picture(
-      cr,
-      m.small_covers.get(item.art()).and_then(Option::as_ref),
-      left,
-      y + 5,
-      32,
-      "♪",
-    )?;
+    row_cover(cr, m, item.art(), y)?;
     color(cr, TEXT, 1.);
-    let text_width = width - if action { 66 } else { 120 };
+    let text_width = PLAYER_X - ROW_TEXT_X - if action { 48 } else { 93 };
     row_title(
       cr,
       m,
       name,
-      (left + 39, y + 4, text_width),
+      (ROW_TEXT_X, y + ROW_TITLE_Y, text_width),
       y,
-      RESULTS_ROW,
       Semibold,
     )?;
     color(cr, DIM, 1.);
     label(
       cr,
       detail,
-      (left + 39, y + 23, text_width),
-      11,
+      (ROW_TEXT_X, y + ROW_DETAIL_Y, text_width),
+      12,
       Normal,
       Left,
     );
+    let button_y = y + (LIST_ROW - 4 - 30) / 2;
     if !action && m.signed_in {
-      button("+", SAVE_X - 18, y + 6, 34)?;
+      button("+", SAVE_X - 18, button_y, 34)?;
     }
-    button(if action { "›" } else { "…" }, PLAYER_X - 40, y + 6, 32)
+    button(if action { "›" } else { "…" }, PLAYER_X - 40, button_y, 32)
   })
 }
