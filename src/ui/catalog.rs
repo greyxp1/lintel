@@ -358,8 +358,7 @@ impl Model {
         self.search_status = None;
         return Some(self.reload_catalog());
       }
-      let query = self.search_query.trim();
-      return (x >= PLAYER_X - 36 && !query.is_empty()).then(|| Action::Search(query.into()));
+      return (x >= IDENTIFY_X).then_some(Action::Identify);
     }
     if y >= SEARCH_END && self.browsing() {
       return (x < MUSIC_LEFT + 190)

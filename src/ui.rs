@@ -51,9 +51,8 @@ const TAB_START: i32 = MUSIC_LEFT - 4;
 const TAB_WIDTH: i32 = 28;
 const MUSIC_TAB_WIDTH: i32 = 94;
 const MUSIC_TAB_HEIGHT: i32 = 32;
-/// The song recognition button follows the tabs with a square highlight.
-const IDENTIFY_X: i32 = TAB_START + 4 * MUSIC_TAB_WIDTH;
-const IDENTIFY_WIDTH: i32 = MUSIC_TAB_HEIGHT + 3;
+/// Song recognition sits at the end of the search field.
+const IDENTIFY_X: i32 = PLAYER_X - 38;
 const SAVE_WIDTH: i32 = 55;
 const SAVE_X: i32 = PLAYER_X - SAVE_WIDTH - 12;
 const LIST_Y: i32 = PANEL_Y + 60;
@@ -2269,11 +2268,6 @@ impl Model {
       {
         return self.music_tab_shortcut(((x - TAB_START) / MUSIC_TAB_WIDTH) as usize);
       }
-      if (TAB_Y..TAB_Y + MUSIC_TAB_HEIGHT).contains(&y)
-        && (IDENTIFY_X..IDENTIFY_X + IDENTIFY_WIDTH).contains(&x)
-      {
-        return Some(Action::Identify);
-      }
       if self.lyrics_view() {
         let line = self
           .lyric_hits
@@ -3326,16 +3320,34 @@ fn paint_search_field(cr: &Context, model: &Model) -> cairo::Result<()> {
   let left = MUSIC_LEFT;
   let width = PLAYER_X - left - 8;
   fill_round(cr, (left - 3, LIST_Y, width + 3, 30), 6.0, 0x313244, 1.0)?;
-  color(cr, TEXT, 1.0);
-  let query = if model.search_query.is_empty() {
-    "Search songs, artists, albums and playlists"
-  } else {
+  color(cr, DIM, 1.0);
+  search_symbol(cr, left + 7, LIST_Y + 15)?;
+  let button = (IDENTIFY_X + 3, LIST_Y + 3, 24, 24);
+  if model.identifying || model.hovering(button) {
+    let alpha = if model.identifying { 0.26 } else { 0.16 };
+    fill_round(cr, button, 5.0, model.music_accent(), alpha)?;
+  }
+  color(
+    cr,
+    if model.identifying {
+      model.music_accent()
+    } else {
+      TEXT
+    },
+    1.0,
+  );
+  identify_symbol(cr, IDENTIFY_X + 15, LIST_Y + 15)?;
+  let query = if !model.search_query.is_empty() {
     &model.search_query
+  } else if model.identifying {
+    "Listening…"
+  } else {
+    "Search songs, artists, albums and playlists"
   };
   let layout = text_layout(cr, query, 12, Normal);
-  let x = f64::from(left + 3);
+  let x = f64::from(left + 22);
   let y = f64::from(LIST_Y + 6);
-  let field_width = f64::from(width - 33);
+  let field_width = f64::from(IDENTIFY_X - 6) - x;
   let (caret, _) = layout.cursor_pos(model.search_cursor as i32);
   let caret_x = f64::from(caret.x()) / f64::from(SCALE);
   let scroll = (caret_x - field_width + 2.0).max(0.0);
@@ -3358,10 +3370,7 @@ fn paint_search_field(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.rectangle(x + caret_x - scroll, y + 1.0, 1.0, 15.0);
     cr.fill()?;
   }
-  cr.restore()?;
-  color(cr, TEXT, 1.0);
-  search_symbol(cr, PLAYER_X - 20, LIST_Y + 15)?;
-  Ok(())
+  cr.restore()
 }
 
 fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
@@ -3419,13 +3428,6 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       Center,
     );
   }
-  tab(IDENTIFY_X, IDENTIFY_WIDTH, model.identifying)?;
-  identify_symbol(
-    cr,
-    IDENTIFY_X + 1 + MUSIC_TAB_HEIGHT / 2,
-    TAB_Y + MUSIC_TAB_HEIGHT / 2,
-  )?;
-
   if model.lyrics_view() {
     if model.lyrics_scrolled && model.lyric_marker().is_some() {
       let rect = (FOLLOW_X, TAB_Y, FOLLOW_WIDTH, MUSIC_TAB_HEIGHT);
