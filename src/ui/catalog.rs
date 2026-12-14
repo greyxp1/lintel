@@ -33,6 +33,7 @@ pub(super) fn library(cr: &Context, model: &Model) -> cairo::Result<()> {
   Ok(())
 }
 
+#[derive(Clone)]
 pub enum Row {
   Link(Link),
   Song(Song),
@@ -67,6 +68,8 @@ pub struct Browser {
   next: Option<String>,
   paged: bool,
   pub loading: bool,
+  /// The previous search's rows, shown until the next search replaces them.
+  stale: bool,
   options: Option<(Song, Scroll, MusicTab)>,
 }
 
@@ -86,7 +89,7 @@ impl Browser {
       self.recent.push_front(CachedPage {
         source: self.history[self.cursor].1.clone(),
         loaded,
-        rows: std::mem::take(&mut self.rows),
+        rows: self.rows.clone(),
         next: self.next.take(),
         paged: self.paged,
         scroll,
@@ -112,13 +115,27 @@ impl Browser {
     }
   }
 
-  pub(super) fn clear_search(&mut self, scroll: Scroll) {
+  pub(super) fn clear_search(&mut self, scroll: Scroll, keep: bool) {
     self.remember(scroll);
-    let recent = std::mem::take(&mut self.recent);
+    let rows = if keep {
+      std::mem::take(&mut self.rows)
+    } else {
+      Vec::new()
+    };
     *self = Self {
-      recent,
+      recent: std::mem::take(&mut self.recent),
+      stale: !rows.is_empty(),
+      rows,
       ..Default::default()
     };
+  }
+
+  /// Ends a load, dropping rows kept from the previous search.
+  pub fn finish_load(&mut self) {
+    self.loading = false;
+    if std::mem::take(&mut self.stale) {
+      self.rows.clear();
+    }
   }
 
   fn playlist(&self) -> Option<&str> {
@@ -209,6 +226,7 @@ impl Model {
       && page.loaded.elapsed() < Duration::from_secs(120)
     {
       b.rows = page.rows;
+      b.stale = false;
       b.loaded = Some(page.loaded);
       b.paged = page.paged;
       b.next = page.next;
@@ -220,7 +238,6 @@ impl Model {
 
   pub fn reload_catalog(&mut self) -> Action {
     self.catalog_scroll = Scroll::default();
-    self.list_started = Some(Instant::now());
     self.music_tab = MusicTab::Search;
     self.search_pending = None;
     self.search_status = None;
@@ -234,10 +251,16 @@ impl Model {
     b.loading = false;
     b.loaded = None;
     b.paged = false;
-    b.rows.clear();
+    if !b.stale {
+      b.rows.clear();
+    }
     self.search_query = match &b.history[b.cursor].1 {
       Source::Search(q) => q.clone(),
-      _ => String::new(),
+      _ => {
+        // Only browsed pages slide in, since sliding would shake the search field.
+        self.list_started = Some(Instant::now());
+        String::new()
+      }
     };
     self.search_cursor = self.search_query.len();
     Action::Catalog
@@ -254,7 +277,10 @@ impl Model {
     }
     let b = &self.browser;
     let source = b.history.get(b.cursor)?.1.clone();
-    if !b.rows.is_empty() && (b.next.is_none() || self.passing_rows().end + 2 < b.rows.len()) {
+    if !b.stale
+      && !b.rows.is_empty()
+      && (b.next.is_none() || self.passing_rows().end + 2 < b.rows.len())
+    {
       return None;
     }
     if self.search_status.is_some() {
@@ -397,7 +423,7 @@ impl Model {
     }
   }
 
-  pub(super) fn browsing(&self) -> bool {
+  pub fn browsing(&self) -> bool {
     matches!(
       self.browser.history.get(self.browser.cursor),
       Some((_, Source::Browse(_)))

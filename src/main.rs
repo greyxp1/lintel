@@ -1458,10 +1458,10 @@ fn fetch_small_covers(display: &Rc<Display>) {
         if revision != state.search_revision {
           return;
         }
-        state.browser.loading = false;
+        state.browser.finish_load();
         match result {
           Ok(page) => {
-            if state.browser.rows.is_empty() {
+            if state.browser.rows.is_empty() && state.browsing() {
               state.list_started = Some(Instant::now());
             }
             state.browser.append(page);

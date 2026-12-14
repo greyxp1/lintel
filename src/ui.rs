@@ -1889,7 +1889,8 @@ impl Model {
   pub fn search_edited(&mut self) {
     self.search_row = None;
     self.search_revision = self.search_revision.wrapping_add(1);
-    self.browser.clear_search(self.scroll);
+    let keep = !self.search_query.trim().is_empty();
+    self.browser.clear_search(self.scroll, keep);
     self.search_status = None;
     self.add_feedback = None;
     self.scroll = Scroll::default();
