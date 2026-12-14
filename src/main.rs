@@ -234,9 +234,10 @@ fn run() -> Result<()> {
           state.select(Panel::Music);
           state.bar_visible = true;
           state.bar_grabbed = true;
-        } else if state.bar_grabbed || state.panel != Panel::None {
+        } else if state.bar_grabbed {
           state.dismiss_bar();
         } else {
+          // A panel opened by pointer stays open and takes the keyboard.
           state.bar_visible = true;
           state.bar_grabbed = true;
         }
