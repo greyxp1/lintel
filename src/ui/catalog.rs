@@ -4,35 +4,6 @@ use crate::media::{
   catalog::{Link, Page, Source},
 };
 
-const DESTINATIONS: [(&str, &str); 6] = [
-  ("Home", "FEmusic_home"),
-  ("Explore", "FEmusic_explore"),
-  ("History", "FEmusic_history"),
-  ("Liked songs", "VLLM"),
-  ("Albums", "FEmusic_liked_albums"),
-  ("Artists", "FEmusic_library_corpus_track_artists"),
-];
-pub(super) const PLAYLIST_Y: i32 = LIST_Y + 78;
-const TILE: i32 = 105;
-
-pub(super) fn library(cr: &Context, model: &Model) -> cairo::Result<()> {
-  for (i, (title, _)) in DESTINATIONS.iter().enumerate() {
-    let x = TAB_START + i as i32 % 3 * TILE;
-    let y = LIST_Y + i as i32 / 3 * 36;
-    let rect = (x, y, TILE - 5, 31);
-    fill_round(
-      cr,
-      rect,
-      8.,
-      model.music_accent(),
-      if model.hovering(rect) { 0.25 } else { 0.09 },
-    )?;
-    color(cr, TEXT, 1.);
-    label(cr, title, (x, y + 7, TILE - 5), 13, Medium, Center);
-  }
-  Ok(())
-}
-
 #[derive(Clone)]
 pub enum Row {
   Link(Link),
@@ -174,17 +145,6 @@ impl Browser {
 
 impl Model {
   pub(super) fn library_hit(&mut self, x: i32, y: i32) -> Option<Action> {
-    if y < PLAYLIST_Y {
-      let col = (x - TAB_START) / TILE;
-      if col >= 3 {
-        return None;
-      }
-      if !self.signed_in && (y >= LIST_Y + 36 || col == 2) {
-        return Some(Action::SignIn);
-      }
-      let (name, id) = DESTINATIONS.get(((y - LIST_Y) / 36 * 3 + col) as usize)?;
-      return Some(self.navigate(name.to_string(), Source::Browse(id.to_string())));
-    }
     let list = self.playlists.get(self.list_row_at(y)?)?.clone();
     if x >= PLAYER_X - 46 {
       let id = format!("VL{}", list.id.trim_start_matches("VL"));

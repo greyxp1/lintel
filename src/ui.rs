@@ -1306,11 +1306,7 @@ impl Model {
     match self.panel {
       Panel::Time => (AGENDA_ROW, AGENDA_Y, AGENDA_ROWS as i32 * AGENDA_ROW),
       Panel::Music => match self.music_tab {
-        MusicTab::Playlists => (
-          PLAYLIST_ROW,
-          catalog::PLAYLIST_Y,
-          TAB_END - catalog::PLAYLIST_Y,
-        ),
+        MusicTab::Playlists => (PLAYLIST_ROW, LIST_Y, TAB_END - LIST_Y),
         MusicTab::Queue => (QUEUE_ROW, LIST_Y, TAB_END - LIST_Y),
         MusicTab::Search | MusicTab::Lyrics => (RESULTS_ROW, RESULTS_Y, SEARCH_END - RESULTS_Y),
       },
@@ -3471,7 +3467,6 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
   };
   match model.music_tab {
     MusicTab::Playlists => {
-      catalog::library(cr, model)?;
       if model.playlists.is_empty() && !model.playlist_busy {
         empty(
           if model.signed_in {
@@ -3479,7 +3474,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
           } else {
             "Sign in to see your library"
           },
-          catalog::PLAYLIST_Y,
+          LIST_Y,
           12,
         );
       }
