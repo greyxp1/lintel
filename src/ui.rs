@@ -45,7 +45,8 @@ const PLAYER_WIDTH: i32 = MUSIC_PANEL_WIDTH - 438;
 const TRANSPORT_X: i32 = PLAYER_X + (PLAYER_WIDTH - 3 * BUTTON_WIDTH) / 2;
 const SEEK_Y: i32 = 360;
 const TRANSPORT_Y: i32 = 385;
-const MIX_Y: i32 = PANEL_Y + 323;
+const STATUS_Y: i32 = PANEL_Y + 320;
+const REPEAT_X: i32 = TRANSPORT_X + 3 * BUTTON_WIDTH + 4;
 const TAB_Y: i32 = PANEL_Y + 17;
 const TAB_START: i32 = MUSIC_LEFT - 4;
 const TAB_WIDTH: i32 = 28;
@@ -2207,25 +2208,16 @@ impl Model {
         return (!self.library_refreshing && !self.playlist_busy && self.sign_in_hit(x, y))
           .then_some(Action::SignIn);
       }
-      if !self.lyrics_view()
-        && self.music_status().is_none()
-        && at(PLAYER_X + 10, MIX_Y - 6, PLAYER_WIDTH - 20, 17)
-      {
-        return Some(Action::Playback(if x < PLAYER_X + 106 {
-          Playback::Repeat
-        } else {
-          Playback::Volume(
-            (f64::from(x - PLAYER_X - 134) / f64::from(PLAYER_WIDTH - 161)).clamp(0., 1.),
-          )
-        }));
+      let buttons = PANEL_Y + TRANSPORT_Y + self.player_shift() + 1;
+      if at(REPEAT_X, buttons, TAB_WIDTH, 28) {
+        return Some(Action::Playback(Playback::Repeat));
       }
-      let buttons = PANEL_Y + TRANSPORT_Y + self.player_shift();
       if !self.playlist_busy
         && at(
           PLAYER_SIGN_OUT_X,
           buttons,
           if self.signed_in { TAB_WIDTH } else { 54 },
-          27,
+          28,
         )
       {
         if !self.signed_in {
@@ -2234,7 +2226,7 @@ impl Model {
         self.confirmation = Some(MusicConfirmation::SignOut);
         return None;
       }
-      if self.can_remove_song() && at(PLAYER_REMOVE_X, buttons, TAB_WIDTH, 27) {
+      if self.can_remove_song() && at(PLAYER_REMOVE_X, buttons, TAB_WIDTH, 28) {
         self.confirmation = self.selected_playlist.as_ref().map(|playlist| {
           MusicConfirmation::Remove(Removal {
             playlist: playlist.id.clone(),
@@ -2669,6 +2661,38 @@ fn sign_out_button(cr: &Context, x: i32, y: i32, height: i32) -> cairo::Result<(
   sign_out_symbol(cr, x, y)
 }
 
+/// Loops arrows around the center, marking repeat-one with a 1 badge on the corner.
+fn repeat_symbol(cr: &Context, x: f64, y: f64, one: bool) -> cairo::Result<()> {
+  cr.set_line_width(1.5);
+  cr.move_to(x - 7.0, y + 1.0);
+  cr.arc(x - 4.0, y - 1.0, 3.0, PI, 1.5 * PI);
+  cr.line_to(x + 5.0, y - 4.0);
+  cr.move_to(x + 2.5, y - 6.5);
+  cr.line_to(x + 5.0, y - 4.0);
+  cr.line_to(x + 2.5, y - 1.5);
+  cr.move_to(x + 7.0, y - 1.0);
+  cr.arc(x + 4.0, y + 1.0, 3.0, 0.0, 0.5 * PI);
+  cr.line_to(x - 5.0, y + 4.0);
+  cr.move_to(x - 2.5, y + 1.5);
+  cr.line_to(x - 5.0, y + 4.0);
+  cr.line_to(x - 2.5, y + 6.5);
+  cr.stroke()?;
+  if one {
+    cr.arc(x + 7.0, y - 6.0, 4.5, 0.0, TAU);
+    cr.fill()?;
+    color(cr, 0x181825, 1.0);
+    label_middle(
+      cr,
+      "1",
+      (x as i32 + 3, y as i32 - 10, 8, 8),
+      7,
+      Bold,
+      Center,
+    );
+  }
+  Ok(())
+}
+
 fn sign_out_symbol(cr: &Context, x: f64, y: f64) -> cairo::Result<()> {
   cr.set_line_width(1.45);
   cr.move_to(x - 1.0, y - 6.0);
@@ -3067,9 +3091,35 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.fill()?;
     cr.restore()?;
   }
-  if model.can_remove_song() && model.hovering((PLAYER_REMOVE_X, top, TAB_WIDTH, 27)) {
-    fill_round(cr, (PLAYER_REMOVE_X, 5, TAB_WIDTH, 27), 6.0, ERROR, 0.20)?;
+  // The small buttons share the transport icons' center line.
+  let small = |x| (x, top + 1, TAB_WIDTH, 28);
+  if model.can_remove_song() && model.hovering(small(PLAYER_REMOVE_X)) {
+    fill_round(cr, (PLAYER_REMOVE_X, 6, TAB_WIDTH, 28), 6.0, ERROR, 0.20)?;
   }
+  if model.hovering(small(REPEAT_X)) {
+    fill_round(
+      cr,
+      (REPEAT_X, 6, TAB_WIDTH, 28),
+      6.0,
+      model.music_accent(),
+      0.16,
+    )?;
+  }
+  color(
+    cr,
+    if track.repeat == 0 {
+      DIM
+    } else {
+      model.music_accent()
+    },
+    1.0,
+  );
+  repeat_symbol(
+    cr,
+    f64::from(REPEAT_X + TAB_WIDTH / 2),
+    20.0,
+    track.repeat == 2,
+  )?;
   if model.can_remove_song() {
     let trash = f64::from(PLAYER_REMOVE_X + TAB_WIDTH / 2);
     color(cr, ERROR, 1.);
@@ -3084,10 +3134,10 @@ fn transport(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.line_to(trash + 4.5, 18.0);
     cr.stroke()?;
   }
-  if !model.playlist_busy && model.hovering((PLAYER_SIGN_OUT_X, top, TAB_WIDTH, 27)) {
+  if !model.playlist_busy && model.hovering(small(PLAYER_SIGN_OUT_X)) {
     fill_round(
       cr,
-      (PLAYER_SIGN_OUT_X, 5, TAB_WIDTH, 27),
+      (PLAYER_SIGN_OUT_X, 6, TAB_WIDTH, 28),
       6.0,
       model.music_accent(),
       0.16,
@@ -4268,41 +4318,11 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         label(
           cr,
           status,
-          (PLAYER_X + 8, MIX_Y - 5, PLAYER_WIDTH - 18),
+          (PLAYER_X + 8, STATUS_Y, PLAYER_WIDTH - 18),
           11,
           Normal,
           Center,
         );
-      } else {
-        color(cr, model.music_accent(), 1.);
-        let mode = match model.track.repeat {
-          1 => "Repeat all",
-          2 => "Repeat one",
-          _ => "Repeat off",
-        };
-        label(
-          cr,
-          mode,
-          (PLAYER_X + 12, MIX_Y - 5, 94),
-          11,
-          Semibold,
-          Center,
-        );
-        paint_speaker(cr, f64::from(PLAYER_X + 116), f64::from(MIX_Y + 2))?;
-        let width = PLAYER_WIDTH - 161;
-        fill_round(cr, (PLAYER_X + 134, MIX_Y, width, 4), 2., 0x45475a, 1.)?;
-        fill_round(
-          cr,
-          (
-            PLAYER_X + 134,
-            MIX_Y,
-            (model.track.volume * f64::from(width)) as i32,
-            4,
-          ),
-          2.,
-          model.music_accent(),
-          1.,
-        )?;
       }
       paint_music_library(cr, model)?;
     }

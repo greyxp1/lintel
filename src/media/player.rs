@@ -71,7 +71,6 @@ pub enum Playback {
   Append(Song),
   Jump(usize, String),
   Repeat,
-  Volume(f64),
 }
 
 pub(super) struct Player {
@@ -144,11 +143,6 @@ impl Player {
       *t = Track::default();
     }
     t.repeat = self.session.repeat;
-    t.volume = if self.session.muted {
-      0.
-    } else {
-      self.session.volume
-    };
     t.at_end = !t.playing && t.duration > 0. && t.position + 0.5 >= t.duration;
     let _ = self.updates.try_send(t.clone());
   }
@@ -467,7 +461,6 @@ pub fn apply(action: Playback) -> Result<()> {
       p.track.playing = true;
       p.restart(0.);
     }
-    Volume(value) => player().set_volume(value),
     Repeat => {
       let mut p = player();
       let mode = match p.repeat() {

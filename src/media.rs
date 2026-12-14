@@ -31,7 +31,6 @@ pub struct Track {
   pub queue_songs: Arc<Vec<QueueSong>>,
   pub queue_index: usize,
   pub repeat: u8,
-  pub volume: f64,
   pub position: f64,
   pub duration: f64,
   pub progressing_since: Option<Instant>,
