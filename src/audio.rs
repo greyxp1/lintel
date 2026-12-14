@@ -177,7 +177,7 @@ pub fn streams(player: u32, graph: Option<&[Value]>) -> Vec<Stream> {
   streams
 }
 
-/// Whether a `pactl subscribe` line can change what the audio panel shows, skipping the client
+/// Whether a `pactl subscribe` line can change what the sound tab shows, skipping the client
 /// events that every `pactl` call, including Lintel's own, produces.
 pub fn mixer_event(line: &str) -> bool {
   line.split_whitespace().any(|word| {

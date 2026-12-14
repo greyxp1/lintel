@@ -86,7 +86,7 @@ fn search(display: &Rc<Display>, found: &Match) {
   }
   state.bar_visible = true;
   state.pointer_generation = state.pointer_generation.wrapping_add(1);
-  state.music_tab = MusicTab::Search;
+  state.show_music_tab(MusicTab::Search);
   state.search_query = format!("{} {}", found.title, found.artist);
   state.search_cursor = state.search_query.len();
   state.search_edited();

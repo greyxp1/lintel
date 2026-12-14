@@ -50,7 +50,7 @@ const REPEAT_X: i32 = TRANSPORT_X + 3 * BUTTON_WIDTH + 4;
 const TAB_Y: i32 = PANEL_Y + 17;
 const TAB_START: i32 = MUSIC_LEFT - 4;
 const TAB_WIDTH: i32 = 28;
-const MUSIC_TAB_WIDTH: i32 = 94;
+const MUSIC_TAB_WIDTH: i32 = 84;
 const MUSIC_TAB_HEIGHT: i32 = 32;
 /// Song recognition sits at the end of the search field.
 const IDENTIFY_X: i32 = PLAYER_X - 38;
@@ -117,11 +117,20 @@ const VOLUME_FEEDBACK_HEIGHT: i32 = 32;
 const POPUP_CLOSE_X: i32 = POPUP_WIDTH - 32;
 const POPUP_CLOSE_Y: i32 = 12;
 const POPUP_CLOSE_SIZE: i32 = 24;
-const AUDIO_NAME_X: i32 = PANEL_X + 43;
+/// The sound tab fills the music list's column.
+const AUDIO_BUTTON_X: i32 = MUSIC_LEFT - 2;
 const AUDIO_BUTTON_SIZE: i32 = 28;
-const AUDIO_BUTTON_X: i32 = AUDIO_NAME_X - 33;
-const AUDIO_DEVICES: [Device; 2] = [Device::Output, Device::Input];
-const APP_AUDIO_Y: i32 = 135;
+const AUDIO_NAME_X: i32 = AUDIO_BUTTON_X + 33;
+const AUDIO_RIGHT: i32 = PLAYER_X - 8;
+const SLIDER_X: i32 = MUSIC_LEFT + 123;
+const SLIDER_END: i32 = AUDIO_RIGHT - 36;
+/// Section headings are this tall, and the devices and music sections start at these heights.
+const SOUND_HEADING: i32 = 22;
+const SOUND_DEVICES_Y: i32 = LIST_Y;
+const SOUND_MUSIC_Y: i32 = LIST_Y + 100;
+const SOUND_ROW: i32 = 35;
+/// A heading's labeled switch, which the whole label toggles.
+const SOUND_TOGGLE_X: i32 = AUDIO_RIGHT - 150;
 
 #[derive(Clone, Default)]
 pub struct Notice {
@@ -237,7 +246,6 @@ pub enum Panel {
   Music,
   History,
   Tray,
-  Audio,
   Time,
 }
 
@@ -269,13 +277,15 @@ pub enum MusicTab {
   Queue,
   Lyrics,
   Search,
+  Sound,
 }
 
-const MUSIC_TABS: [MusicTab; 4] = [
-  MusicTab::Playlists,
-  MusicTab::Queue,
-  MusicTab::Lyrics,
-  MusicTab::Search,
+const MUSIC_TABS: [(MusicTab, &str); 5] = [
+  (MusicTab::Playlists, "Library"),
+  (MusicTab::Queue, "Queue"),
+  (MusicTab::Lyrics, "Lyrics"),
+  (MusicTab::Search, "Search"),
+  (MusicTab::Sound, "Sound"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -421,7 +431,6 @@ pub enum Action {
   CopySong(String),
   RemoveTrack(String, String),
   SmallCovers,
-  OpenAudio,
   Seek(f64),
   Play(Playlist),
   RemoveSong(Removal),
@@ -513,7 +522,7 @@ const BUTTONS: [(Panel, i32, i32); 5] = [
   (Panel::History, HISTORY_X, UTILITY_WIDTH),
   (Panel::Tray, TRAY_X, UTILITY_WIDTH),
   (Panel::Time, CLOCK_X, CLOCK_WIDTH),
-  (Panel::Audio, AUDIO_X, UTILITY_WIDTH),
+  (Panel::Music, AUDIO_X, UTILITY_WIDTH),
   (Panel::Music, MUSIC_X, UTILITY_WIDTH),
 ];
 
@@ -606,7 +615,7 @@ pub struct Model {
   pub streams: Vec<Stream>,
   icons: HashMap<String, Option<ImageSurface>>,
   pub slider_preview: Option<(Slider, u8)>,
-  /// The mixer event subscriber, kept while the audio panel is open.
+  /// The mixer event subscriber, kept while the sound tab is open.
   pub audio_events: Option<AudioHelper>,
   pub music_mix: bool,
   pub music_levels: [Option<(u64, Volume)>; 2],
@@ -683,7 +692,7 @@ impl Model {
       self.panel,
       Panel::Music | Panel::History | Panel::Tray | Panel::Time
     ) && self.bar_pointer != pointer;
-    changed |= self.panel == Panel::Audio && monitor_hit(self.bar_pointer) != monitor_hit(pointer);
+
     self.bar_pointer = pointer;
     if pointer.is_none() {
       self.row_scroll.set(None);
@@ -700,11 +709,13 @@ impl Model {
       && !self.playlist_busy
       && pointer.is_some_and(|(x, y)| self.sign_in_hit(x as i32, y as i32));
     changed |= self.sign_in_hover.update(sign_in);
-    let audio_rows = 2 + self.music_audio_rows();
+    let audio_rows = if self.sound_open() {
+      2 + self.music_audio_rows()
+    } else {
+      0
+    };
     for (index, hover) in self.audio_hover.iter_mut().enumerate() {
-      changed |= hover.update(
-        self.panel == Panel::Audio && index < audio_rows && audio_button_hit(pointer, index),
-      );
+      changed |= hover.update(index < audio_rows && audio_button_hit(pointer, index));
     }
     changed
   }
@@ -872,14 +883,16 @@ impl Model {
     }
   }
 
-  fn app_audio_y(&self) -> i32 {
-    let music_rows = self.music_audio_rows() as i32;
-    APP_AUDIO_Y
-      + if music_rows > 0 {
-        22 + music_rows * 35
-      } else {
-        0
-      }
+  /// The applications heading, which follows the music section when there is one.
+  fn apps_heading_y(&self) -> i32 {
+    match self.music_audio_rows() as i32 {
+      0 => SOUND_MUSIC_Y,
+      rows => SOUND_MUSIC_Y + SOUND_HEADING + rows * SOUND_ROW + 8,
+    }
+  }
+
+  pub fn sound_open(&self) -> bool {
+    self.panel == Panel::Music && self.music_tab == MusicTab::Sound
   }
 
   fn music_slider(&self, channel: MusicChannel) -> Option<(Slider, Volume)> {
@@ -928,7 +941,7 @@ impl Model {
     {
       self.history_tab = section;
     }
-    if panel != Panel::Audio {
+    if panel != Panel::Music {
       self.audio_events = None;
     }
     self.close_options();
@@ -995,8 +1008,8 @@ impl Model {
         MusicTab::Search if self.options_open() => 0,
         MusicTab::Search if self.playlist_target.is_some() => self.playlist_targets().count(),
         MusicTab::Search => self.browser.rows.len(),
+        MusicTab::Sound => self.app_streams().count(),
       },
-      Panel::Audio => self.app_streams().count(),
       Panel::Time => self.day_events(self.calendar_day()).count(),
       Panel::None => 0,
     }
@@ -1277,7 +1290,7 @@ impl Model {
     }
     if !matches!(
       self.panel,
-      Panel::History | Panel::Tray | Panel::Music | Panel::Audio | Panel::Time
+      Panel::History | Panel::Tray | Panel::Music | Panel::Time
     ) {
       return false;
     }
@@ -1314,8 +1327,11 @@ impl Model {
       Panel::Music => match self.music_tab {
         MusicTab::Playlists | MusicTab::Queue => (LIST_ROW, LIST_Y, TAB_END - LIST_Y),
         MusicTab::Search | MusicTab::Lyrics => (LIST_ROW, RESULTS_Y, SEARCH_END - RESULTS_Y),
+        MusicTab::Sound => {
+          let top = self.apps_heading_y() + SOUND_HEADING;
+          (ROW_HEIGHT, top, TAB_END - top)
+        }
       },
-      Panel::Audio => (ROW_HEIGHT, PANEL_Y + self.app_audio_y(), rows),
       Panel::Tray => (ROW_HEIGHT, TRAY_TOP, rows),
       Panel::History | Panel::None => (ROW_HEIGHT, HISTORY_TOP, rows),
     }
@@ -1636,9 +1652,13 @@ impl Model {
     }
   }
 
+  /// Whether the music panel shows its tabs and player rather than signing in, which the sound
+  /// tab always does.
   pub fn wide_music(&self) -> bool {
     self.panel == Panel::Music
-      && (self.signed_in || (self.library_checked && !self.reconnect && self.signing_in.is_none()))
+      && (self.music_tab == MusicTab::Sound
+        || self.signed_in
+        || (self.library_checked && !self.reconnect && self.signing_in.is_none()))
   }
 
   /// Whether the panel spans the music panel's width instead of the header's.
@@ -1676,15 +1696,6 @@ impl Model {
       }
       Panel::Music if self.lyrics_view() => TRANSPORT_END + 16 + self.player_shift(),
       Panel::Music => MUSIC_BOTTOM,
-      Panel::Audio => {
-        let count = self.count().min(VISIBLE_ROWS) as i32;
-        PANEL_Y
-          + if count == 0 && self.music_audio_rows() == 0 {
-            106
-          } else {
-            self.app_audio_y() + count * ROW_HEIGHT
-          }
-      }
       Panel::History if self.clearable() => self.clear_y() + CLEAR_HEIGHT + CLEAR_PADDING,
       Panel::History => HISTORY_TOP + 7 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
       Panel::Tray => PANEL_Y + 42 + self.count().clamp(1, VISIBLE_ROWS) as i32 * ROW_HEIGHT,
@@ -1737,7 +1748,7 @@ impl Model {
         Box::new(self.playlist_targets().map(|list| list.art.as_str()))
       }
       MusicTab::Search => Box::new(self.browser.rows.iter().map(catalog::Row::art)),
-      MusicTab::Lyrics => return Vec::new(),
+      MusicTab::Lyrics | MusicTab::Sound => return Vec::new(),
     };
     let rows = self.passing_rows();
     urls.skip(rows.start).take(rows.len()).collect()
@@ -1903,7 +1914,32 @@ impl Model {
     if !self.wide_music() || self.confirmation.is_some() {
       return None;
     }
-    let tab = *MUSIC_TABS.get(index)?;
+    Some(self.show_music_tab(MUSIC_TABS.get(index)?.0))
+  }
+
+  /// Opens the music panel, on the sound tab for the audio button, and returns the action that
+  /// loads what it shows.
+  pub fn open_music_panel(&mut self, sound: bool) -> Action {
+    let tab = if sound {
+      MusicTab::Sound
+    } else if self.music_tab == MusicTab::Sound {
+      MusicTab::Playlists
+    } else {
+      self.music_tab
+    };
+    if self.panel == Panel::Music {
+      self.confirmation = None;
+      return self.show_music_tab(tab);
+    }
+    self.select(Panel::Music);
+    self.music_tab = tab;
+    Action::OpenMusic
+  }
+
+  pub fn show_music_tab(&mut self, tab: MusicTab) -> Action {
+    if tab != MusicTab::Sound {
+      self.audio_events = None;
+    }
     self.close_options();
     if self.music_tab == MusicTab::Search && self.playlist_target.is_none() {
       self.catalog_scroll = self.scroll;
@@ -1929,7 +1965,7 @@ impl Model {
       self.reveal_row(self.track.queue_index);
     }
     self.cancel_queue_drag();
-    Some(Action::MusicTab(tab))
+    Action::MusicTab(tab)
   }
 
   pub fn scroll_focused_panel(&mut self, down: bool) -> bool {
@@ -2067,6 +2103,33 @@ impl Model {
     })
   }
 
+  fn sound_hit(&self, x: i32, y: i32, right: bool) -> Option<Action> {
+    let pointer = Some((f64::from(x), f64::from(y)));
+    if !right && sound_toggle_hit(pointer, SOUND_DEVICES_Y) {
+      return Some(Action::ToggleMonitor);
+    }
+    if !right && self.music_mix && sound_toggle_hit(pointer, SOUND_MUSIC_Y) {
+      return Some(Action::ToggleMic);
+    }
+    let row = (0..2 + self.music_audio_rows()).find(|&index| {
+      let top = audio_slider_y(index) - 13;
+      (top..top + SOUND_ROW).contains(&y)
+    });
+    if let Some(index) = row {
+      let slider = match index {
+        0 => Slider::Device(Device::Output),
+        1 => Slider::Device(Device::Input),
+        _ => self.music_slider(MusicChannel::ALL[index - 2])?.0,
+      };
+      return slider.pick(x, right || audio_button_hit(pointer, index));
+    }
+    if !right && x < SLIDER_X {
+      return None;
+    }
+    let stream = self.app_streams().nth(self.list_row_at(y)?)?;
+    Slider::Stream(stream.id).pick(x, right)
+  }
+
   pub fn hit(&mut self, layer: Layer, x: i32, y: i32, right: bool) -> Option<Action> {
     if layer == Layer::Popup {
       let (row, target) = self.popup_target(x, y)?;
@@ -2091,11 +2154,20 @@ impl Model {
         let recording = matches!(self.recording, Recording::Recording { .. });
         return (recording && !right).then_some(Action::StopRecording);
       }
-      let (panel, _, _) = BUTTONS
+      let (panel, left, _) = BUTTONS
         .into_iter()
         .find(|&(_, left, width)| (left..left + width).contains(&x))?;
       if right && panel == Panel::History {
         return Some(Action::ToggleDoNotDisturb);
+      }
+      if panel == Panel::Music {
+        // Both the audio and the music buttons open the music panel, the first on its sound tab.
+        let sound = left == AUDIO_X;
+        if self.panel == Panel::Music && self.sound_open() == sound {
+          self.select(Panel::None);
+          return None;
+        }
+        return Some(self.open_music_panel(sound));
       }
       if self.panel == panel {
         self.select(Panel::None);
@@ -2103,50 +2175,7 @@ impl Model {
       }
       self.select(panel);
       return match panel {
-        Panel::Audio => Some(Action::OpenAudio),
-        Panel::Music => Some(Action::OpenMusic),
         Panel::Time => self.sync_calendar(true),
-        _ => None,
-      };
-    }
-    if self.panel == Panel::Audio {
-      if !right && monitor_hit(pointer) {
-        return Some(Action::ToggleMonitor);
-      }
-      if let Some((_, device)) = AUDIO_DEVICES
-        .into_iter()
-        .enumerate()
-        .find(|(index, _)| audio_button_hit(pointer, *index))
-      {
-        return Some(Action::Volume(Slider::Device(device), None));
-      }
-      if !(PANEL_X + 12..PANEL_X + PANEL_WIDTH - 12).contains(&x) {
-        return None;
-      }
-      for (index, channel) in MusicChannel::ALL
-        .into_iter()
-        .take(self.music_audio_rows())
-        .enumerate()
-      {
-        let index = index + 2;
-        let top = audio_slider_y(index) - 12;
-        if !(top..top + 35).contains(&y) {
-          continue;
-        }
-        if !right && channel == MusicChannel::Send && audio_button_hit(pointer, index) {
-          return Some(Action::ToggleMic);
-        }
-        return self
-          .music_slider(channel)
-          .and_then(|(slider, _)| slider.pick(x, right || audio_button_hit(pointer, index)));
-      }
-      return match y - PANEL_Y {
-        34..=68 => Slider::Device(Device::Output).pick(x, right),
-        69..=103 => Slider::Device(Device::Input).pick(x, right),
-        _ if right || x >= SLIDER_X => self
-          .app_streams()
-          .nth(self.list_row_at(y)?)
-          .and_then(|stream| Slider::Stream(stream.id).pick(x, right)),
         _ => None,
       };
     }
@@ -2164,6 +2193,12 @@ impl Model {
           }
         }
         return None;
+      }
+      if self.sound_open()
+        && (MUSIC_LEFT - 4..PLAYER_X).contains(&x)
+        && (LIST_Y..TAB_END).contains(&y)
+      {
+        return self.sound_hit(x, y, right);
       }
       let panel = if self.wide_music() {
         MUSIC_PANEL_X..MUSIC_PANEL_X + MUSIC_PANEL_WIDTH
@@ -2256,7 +2291,7 @@ impl Model {
         return None;
       }
       if (TAB_Y..TAB_Y + MUSIC_TAB_HEIGHT).contains(&y)
-        && (TAB_START..TAB_START + 4 * MUSIC_TAB_WIDTH).contains(&x)
+        && (TAB_START..TAB_START + MUSIC_TABS.len() as i32 * MUSIC_TAB_WIDTH).contains(&x)
       {
         return self.music_tab_shortcut(((x - TAB_START) / MUSIC_TAB_WIDTH) as usize);
       }
@@ -2426,7 +2461,6 @@ impl Model {
   }
 }
 
-const SLIDER_X: i32 = PANEL_X + 135;
 const CALENDAR_NAV_Y: i32 = PANEL_Y + 10;
 const CALENDAR_NAV_SIZE: i32 = 28;
 const TODAY_WIDTH: i32 = 46;
@@ -2581,7 +2615,6 @@ fn place_week_cluster(
   }
 }
 
-const MONITOR_X: i32 = PANEL_X + PANEL_WIDTH - 40;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PopupTarget {
   Card,
@@ -2620,17 +2653,25 @@ impl Notice {
       .take(2)
   }
 }
-fn monitor_hit(pointer: Option<(f64, f64)>) -> bool {
-  inside(pointer, MONITOR_X, PANEL_Y + 5, 28, 28)
-}
-const SLIDER_END: i32 = PANEL_X + PANEL_WIDTH - 48;
 
+fn sound_toggle_hit(pointer: Option<(f64, f64)>, heading: i32) -> bool {
+  inside(
+    pointer,
+    SOUND_TOGGLE_X,
+    heading,
+    AUDIO_RIGHT - SOUND_TOGGLE_X,
+    SOUND_HEADING,
+  )
+}
+
+/// The top of a sound row's slider, counting the output, input, listen and send rows.
 fn audio_slider_y(index: usize) -> i32 {
-  PANEL_Y
-    + match index {
-      0 | 1 => 43 + index as i32 * 35,
-      _ => 144 + (index as i32 - 2) * 35,
-    }
+  let (heading, row) = if index < 2 {
+    (SOUND_DEVICES_Y, index)
+  } else {
+    (SOUND_MUSIC_Y, index - 2)
+  };
+  heading + SOUND_HEADING + row as i32 * SOUND_ROW + 13
 }
 
 fn audio_button_hit(pointer: Option<(f64, f64)>, index: usize) -> bool {
@@ -3459,16 +3500,9 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
     );
     Ok::<_, cairo::Error>(())
   };
-  for (index, name) in ["Library", "Queue", "Lyrics", "Search"]
-    .into_iter()
-    .enumerate()
-  {
+  for (index, (music_tab, name)) in MUSIC_TABS.into_iter().enumerate() {
     let x = TAB_START + index as i32 * MUSIC_TAB_WIDTH;
-    tab(
-      x,
-      MUSIC_TAB_WIDTH,
-      model.active_music_tab() == MUSIC_TABS[index],
-    )?;
+    tab(x, MUSIC_TAB_WIDTH, model.active_music_tab() == music_tab)?;
     label(
       cr,
       name,
@@ -3727,6 +3761,7 @@ fn paint_music_library(cr: &Context, model: &Model) -> cairo::Result<()> {
       }
     }
     MusicTab::Search => catalog::paint(cr, model, rows_clip)?,
+    MusicTab::Sound => paint_sound(cr, model, rows_clip)?,
   }
   if fade {
     cr.pop_group_to_source()?;
@@ -4135,25 +4170,183 @@ fn paint_audio_button(
 
 fn paint_music_gain(cr: &Context, model: &Model, channel: MusicChannel) -> cairo::Result<()> {
   let index = channel as usize + 2;
-  let y = audio_slider_y(index);
   let level = model.music_slider(channel);
   let send = channel == MusicChannel::Send;
-  let muted = level.is_some_and(|(_, volume)| volume.muted) || (send && !model.mic_route);
-  let ink = if send && model.mic_pending {
-    0xf9e2af
-  } else if send && !muted {
-    0xa6e3a1
-  } else if !send && muted {
-    ERROR
-  } else {
-    TEXT
-  };
+  let muted = level.is_some_and(|(_, volume)| volume.muted);
+  // The send only reaches the mic while it is switched on.
+  let off = send && !model.mic_route;
+  if off {
+    cr.push_group();
+  }
   let device = if send { Device::Input } else { Device::Output };
-  paint_audio_button(cr, model, index, device, ink, muted.then_some(7.0))?;
+  let ink = if muted { ERROR } else { TEXT };
+  paint_audio_button(cr, model, index, device, ink, muted.then_some(8.0))?;
   if let Some((slider, volume)) = level {
-    draw_volume(cr, y, slider, model.volume(slider, Some(volume)).as_ref())?;
+    let volume = model.volume(slider, Some(volume));
+    draw_volume(cr, audio_slider_y(index), slider, volume.as_ref())?;
+  }
+  if off {
+    cr.pop_group_to_source()?;
+    cr.paint_with_alpha(0.45)?;
   }
   Ok(())
+}
+
+/// Paints a sound section heading with an optional status and labeled switch.
+fn paint_sound_heading(
+  cr: &Context,
+  model: &Model,
+  y: i32,
+  title: &str,
+  status: Option<(&str, u32)>,
+  toggle: Option<(&str, bool, u32)>,
+) -> cairo::Result<()> {
+  color(cr, DIM, 1.0);
+  label_middle(
+    cr,
+    title,
+    (MUSIC_LEFT, y, 100, SOUND_HEADING),
+    12,
+    Semibold,
+    Left,
+  );
+  if let Some((status, ink)) = status {
+    color(cr, ink, 1.0);
+    label_middle(
+      cr,
+      status,
+      (
+        MUSIC_LEFT + 96,
+        y,
+        SOUND_TOGGLE_X - MUSIC_LEFT - 104,
+        SOUND_HEADING,
+      ),
+      11,
+      Normal,
+      Right,
+    );
+  }
+  let Some((name, on, ink)) = toggle else {
+    return Ok(());
+  };
+  let hovered = sound_toggle_hit(model.bar_pointer, y);
+  color(cr, if on || hovered { TEXT } else { DIM }, 1.0);
+  label_middle(
+    cr,
+    name,
+    (
+      SOUND_TOGGLE_X,
+      y,
+      AUDIO_RIGHT - SOUND_TOGGLE_X - 38,
+      SOUND_HEADING,
+    ),
+    12,
+    Normal,
+    Right,
+  );
+  let (x, top) = (AUDIO_RIGHT - 30, y + (SOUND_HEADING - 16) / 2);
+  fill_round(
+    cr,
+    (x, top, 30, 16),
+    8.0,
+    if on { ink } else { 0x45475a },
+    if hovered && !on { 0.75 } else { 1.0 },
+  )?;
+  color(cr, if on { 0x181825 } else { TEXT }, 1.0);
+  cr.arc(
+    f64::from(x + if on { 22 } else { 8 }),
+    f64::from(top + 8),
+    5.0,
+    0.0,
+    TAU,
+  );
+  cr.fill()
+}
+
+fn paint_sound(cr: &Context, model: &Model, clip: (i32, i32, i32, i32)) -> cairo::Result<()> {
+  paint_sound_heading(
+    cr,
+    model,
+    SOUND_DEVICES_Y,
+    "Devices",
+    model.audio_error.as_deref().map(|error| (error, ERROR)),
+    Some(("Monitor mic", model.monitoring, 0xa6e3a1)),
+  )?;
+  for (index, (device, volume)) in [(Device::Output, model.output), (Device::Input, model.input)]
+    .into_iter()
+    .enumerate()
+  {
+    let muted = volume.is_some_and(|volume| volume.muted);
+    let ink = if muted { ERROR } else { TEXT };
+    paint_audio_button(cr, model, index, device, ink, muted.then_some(8.0))?;
+    let slider = Slider::Device(device);
+    let volume = model.volume(slider, volume);
+    draw_volume(cr, audio_slider_y(index), slider, volume.as_ref())?;
+  }
+  let music_rows = model.music_audio_rows();
+  if music_rows > 0 {
+    let pending = 0xf9e2af;
+    let status = model.mic_error.as_deref().map(|error| (error, ERROR)).or(
+      model
+        .mic_pending
+        .then_some(("Connecting music to mic…", pending)),
+    );
+    let ink = if model.mic_pending { pending } else { 0xa6e3a1 };
+    paint_sound_heading(
+      cr,
+      model,
+      SOUND_MUSIC_Y,
+      "Music",
+      status,
+      model
+        .music_mix
+        .then_some(("Send to mic", model.mic_route, ink)),
+    )?;
+    for channel in MusicChannel::ALL.into_iter().take(music_rows) {
+      paint_music_gain(cr, model, channel)?;
+    }
+  }
+  if model.count() == 0 {
+    return Ok(());
+  }
+  let heading = model.apps_heading_y();
+  paint_sound_heading(cr, model, heading, "Applications", None, None)?;
+  paint_scrolled(cr, model, clip, model.app_streams(), |_, y, stream| {
+    let icon = model.icons.get(&stream.icon).and_then(Option::as_ref);
+    let initial = stream
+      .name
+      .chars()
+      .next()
+      .unwrap_or('?')
+      .to_uppercase()
+      .to_string();
+    picture(cr, icon, MUSIC_LEFT, y + 8, 23, &initial)?;
+    color(cr, TEXT, 1.0);
+    label(
+      cr,
+      &stream.name,
+      (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
+      13,
+      Normal,
+      Left,
+    );
+    color(cr, DIM, 1.0);
+    label(
+      cr,
+      if stream.id.recording {
+        "Microphone"
+      } else {
+        "Playback"
+      },
+      (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
+      10,
+      Normal,
+      Left,
+    );
+    let slider = Slider::Stream(stream.id);
+    let volume = model.volume(slider, Some(stream.volume));
+    draw_volume(cr, y + 15, slider, volume.as_ref())
+  })
 }
 
 fn paint_music_confirmation(
@@ -4340,149 +4533,6 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     return Ok(());
   }
 
-  if model.panel == Panel::Audio {
-    label(
-      cr,
-      "Audio",
-      (left, PANEL_Y + 10, PANEL_WIDTH - 24),
-      14,
-      Semibold,
-      Left,
-    );
-    let hovered = monitor_hit(model.bar_pointer);
-    if hovered || model.monitoring {
-      fill_round(
-        cr,
-        (MONITOR_X, PANEL_Y + 5, 28, 28),
-        6.0,
-        ACCENT,
-        if hovered { 0.25 } else { 0.16 },
-      )?;
-    }
-    color(cr, if model.monitoring { 0xa6e3a1 } else { TEXT }, 1.0);
-    let x = f64::from(MONITOR_X + 14);
-    let y = f64::from(PANEL_Y + 19);
-    cr.set_line_width(1.4);
-    cr.move_to(x - 5.0, y - 1.0);
-    cr.curve_to(x - 6.0, y - 9.0, x + 7.0, y - 9.0, x + 6.0, y - 1.0);
-    cr.curve_to(x + 5.0, y + 2.0, x + 2.0, y + 2.0, x + 1.0, y + 5.0);
-    cr.curve_to(x, y + 9.0, x - 5.0, y + 8.0, x - 5.0, y + 4.0);
-    cr.move_to(x - 2.0, y - 2.0);
-    cr.curve_to(x - 2.0, y - 5.0, x + 3.0, y - 5.0, x + 3.0, y - 2.0);
-    cr.stroke()?;
-    for (index, (device, volume)) in [(Device::Output, model.output), (Device::Input, model.input)]
-      .into_iter()
-      .enumerate()
-    {
-      let y = audio_slider_y(index);
-      let muted = volume.is_some_and(|volume| volume.muted);
-      let ink = if muted { ERROR } else { TEXT };
-      paint_audio_button(cr, model, index, device, ink, muted.then_some(8.0))?;
-      let slider = Slider::Device(device);
-      draw_volume(cr, y, slider, model.volume(slider, volume).as_ref())?;
-    }
-    if let Some(error) = &model.audio_error {
-      color(cr, ERROR, 1.0);
-      label(
-        cr,
-        error,
-        (left + 65, PANEL_Y + 12, MONITOR_X - left - 73),
-        11,
-        Normal,
-        Left,
-      );
-    }
-    let music_rows = model.music_audio_rows();
-    if music_rows > 0 {
-      color(cr, DIM, 1.0);
-      label(
-        cr,
-        "Music",
-        (left, PANEL_Y + 114, PANEL_WIDTH - 24),
-        12,
-        Semibold,
-        Left,
-      );
-      if let Some(status) = model
-        .mic_error
-        .as_deref()
-        .or(model.mic_pending.then_some("Connecting music to mic…"))
-      {
-        color(cr, if model.mic_pending { 0xf9e2af } else { ERROR }, 1.0);
-        label(
-          cr,
-          status,
-          (left + 50, PANEL_Y + 114, PANEL_WIDTH - 74),
-          11,
-          Normal,
-          Right,
-        );
-      }
-      for channel in MusicChannel::ALL.into_iter().take(music_rows) {
-        paint_music_gain(cr, model, channel)?;
-      }
-    }
-    if model.count() == 0 {
-      return Ok(());
-    }
-    let app_top = PANEL_Y + model.app_audio_y();
-    color(cr, DIM, 1.0);
-    label(
-      cr,
-      "Applications",
-      (left, app_top - 21, PANEL_WIDTH - 24),
-      12,
-      Semibold,
-      Left,
-    );
-    let clip = (
-      PANEL_X,
-      app_top,
-      PANEL_WIDTH,
-      VISIBLE_ROWS as i32 * ROW_HEIGHT,
-    );
-    return paint_scrolled(cr, model, clip, model.app_streams(), |_, y, stream| {
-      let icon = model.icons.get(&stream.icon).and_then(Option::as_ref);
-      let initial = stream
-        .name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
-      picture(cr, icon, left, y + 8, 23, &initial)?;
-      color(cr, TEXT, 1.0);
-      label(
-        cr,
-        &stream.name,
-        (AUDIO_NAME_X, y + 3, SLIDER_X - AUDIO_NAME_X - 8),
-        13,
-        Normal,
-        Left,
-      );
-      color(cr, DIM, 1.0);
-      label(
-        cr,
-        if stream.id.recording {
-          "Microphone"
-        } else {
-          "Playback"
-        },
-        (AUDIO_NAME_X, y + 19, SLIDER_X - AUDIO_NAME_X - 8),
-        10,
-        Normal,
-        Left,
-      );
-      draw_volume(
-        cr,
-        y + 15,
-        Slider::Stream(stream.id),
-        model
-          .volume(Slider::Stream(stream.id), Some(stream.volume))
-          .as_ref(),
-      )
-    });
-  }
   if model.panel == Panel::Time {
     return paint_calendar(cr, model);
   }
@@ -5589,12 +5639,12 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
       )?;
     }
   }
-  let icon_color = |panel, active| color(cr, if model.panel == panel { active } else { TEXT }, 1.0);
-  icon_color(Panel::Time, ACCENT);
+  let icon_color = |open, active| color(cr, if open { active } else { TEXT }, 1.0);
+  icon_color(model.panel == Panel::Time, ACCENT);
   if let Ok(now) = DateTime::now_local().and_then(|time| time.format("%-I:%M %p")) {
     label(cr, &now, (CLOCK_X, 11, CLOCK_WIDTH), 14, Semibold, Center);
   }
-  icon_color(Panel::History, ACCENT);
+  icon_color(model.panel == Panel::History, ACCENT);
   let bell = f64::from(HISTORY_X + UTILITY_WIDTH / 2);
   cr.set_line_width(1.4);
   cr.new_sub_path();
@@ -5617,7 +5667,7 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
     cr.arc(bell + 9.0, 12.0, 2.5, 0.0, TAU);
     cr.fill()?;
   }
-  icon_color(Panel::Tray, ACCENT);
+  icon_color(model.panel == Panel::Tray, ACCENT);
   let tray = f64::from(TRAY_X + UTILITY_WIDTH / 2);
   for dx in [-6.0, 1.0] {
     for y in [14.0, 21.0] {
@@ -5642,9 +5692,12 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
       label(cr, &elapsed, (x, 12, CLOCK_X + 14 - x), 12, Semibold, Left);
     }
   }
-  icon_color(Panel::Audio, ACCENT);
+  icon_color(model.sound_open(), ACCENT);
   paint_speaker(cr, f64::from(AUDIO_X + UTILITY_WIDTH / 2), 20.0)?;
-  icon_color(Panel::Music, model.music_accent());
+  icon_color(
+    model.panel == Panel::Music && !model.sound_open(),
+    model.music_accent(),
+  );
   let music = f64::from(MUSIC_X + UTILITY_WIDTH / 2);
   cr.new_sub_path();
   cr.arc(music - 2.0, 24.0, 3.0, 0.0, TAU);

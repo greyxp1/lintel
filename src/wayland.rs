@@ -1667,7 +1667,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
         let raw = symbol.raw();
         if raw == xkb::keysyms::KEY_Escape {
           state.actions.push(Action::DismissBar);
-        } else if ctrl && (xkb::keysyms::KEY_1..=xkb::keysyms::KEY_4).contains(&raw) {
+        } else if ctrl && (xkb::keysyms::KEY_1..=xkb::keysyms::KEY_5).contains(&raw) {
           if let Some(action) = state
             .model
             .borrow_mut()

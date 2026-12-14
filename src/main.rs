@@ -231,7 +231,7 @@ fn run() -> Result<()> {
     move |music| {
       bar_display.update(|state| {
         if music {
-          state.select(Panel::Music);
+          state.open_music_panel(false);
           state.bar_visible = true;
           state.bar_grabbed = true;
         } else if state.bar_grabbed {
@@ -249,9 +249,9 @@ fn run() -> Result<()> {
     },
     move || {
       let open = audio_display.update(|state| {
-        let open = state.panel != Panel::Audio;
+        let open = !state.sound_open();
         if open {
-          state.select(Panel::Audio);
+          state.open_music_panel(true);
           state.bar_visible = true;
         } else {
           state.dismiss_bar();
@@ -260,7 +260,7 @@ fn run() -> Result<()> {
         open
       });
       if open {
-        watch_audio(&audio_display);
+        open_music(&audio_display, false);
       }
     },
     move |step| queue_volume(&step_display, AudioChange::OutputStep(step)),
@@ -354,13 +354,9 @@ fn run() -> Result<()> {
               }
             });
           }
-          Action::MusicTab(tab) => {
-            if tab == MusicTab::Lyrics {
-              fetch_lyrics(display);
-            } else {
-              fetch_small_covers(display);
-            }
-          }
+          Action::MusicTab(MusicTab::Lyrics) => fetch_lyrics(display),
+          Action::MusicTab(MusicTab::Sound) => watch_audio(display),
+          Action::MusicTab(_) => fetch_small_covers(display),
           Action::Search(query) => search_music(query, display),
           Action::Catalog => {
             fetch_small_covers(display);
@@ -485,7 +481,7 @@ fn run() -> Result<()> {
               },
             );
           }
-          Action::OpenAudio => watch_audio(display),
+
           Action::ToggleMonitor => {
             if let Some((_, watch)) = monitor.borrow_mut().take() {
               // The watch would otherwise report the helper reaped by its drop.
@@ -869,7 +865,7 @@ fn music_clock_tick(
 
 const AUDIO_SETTLE: Duration = Duration::from_millis(150);
 
-/// Refreshes the audio panel now and after mixer events until it closes.
+/// Refreshes the sound tab now and after mixer events until it closes.
 fn watch_audio(display: &Rc<Display>) {
   use gio::prelude::DataInputStreamExtManual;
   refresh_audio(display);
@@ -912,7 +908,7 @@ fn watch_audio(display: &Rc<Display>) {
 /// Restarts a failed subscriber, refreshing each second meanwhile.
 fn rewatch_audio(display: Rc<Display>) {
   glib::timeout_add_local_once(Duration::from_secs(1), move || {
-    if display.model.borrow().panel == Panel::Audio {
+    if display.model.borrow().sound_open() {
       watch_audio(&display);
     }
   });
@@ -931,7 +927,7 @@ fn settle_audio(display: Rc<Display>, last_event: Rc<Cell<Option<Instant>>>, wai
       return settle_audio(display, last_event, wait);
     }
     last_event.set(None);
-    if display.model.borrow().panel == Panel::Audio {
+    if display.model.borrow().sound_open() {
       refresh_audio(&display);
     }
   });
@@ -1303,6 +1299,9 @@ fn fetch_lyrics(display: &Rc<Display>) {
 }
 
 fn open_music(display: &Rc<Display>, sign_in: bool) {
+  if display.model.borrow().sound_open() {
+    watch_audio(display);
+  }
   let use_cache = !sign_in && !display.model.borrow().library_checked;
   if use_cache && let Some(playlists) = media::cached_library() {
     display.update(|state| state.set_library(&display.pinned, playlists));
