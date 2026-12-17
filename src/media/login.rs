@@ -27,32 +27,47 @@ pub fn login(closed: impl FnOnce()) -> Result<Value> {
   let profile = tempfile::Builder::new()
     .prefix("lintel-login-")
     .tempdir_in(gio::glib::user_runtime_dir())?;
-  let configure = |cmd: &mut Command| {
-    for key in [
-      "XDG_CONFIG_HOME",
-      "XDG_CACHE_HOME",
-      "XDG_DATA_HOME",
-      "XDG_STATE_HOME",
-    ] {
-      cmd.env(key, profile.path());
-    }
-    cmd
-      .arg(format!("--user-data-dir={}", profile.path().display()))
-      .args([
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-sync",
-        "--disable-background-mode",
-      ])
-      .stdout(Stdio::null())
-      .stderr(Stdio::null());
-  };
-  let mut cmd = Command::new(&browser);
-  configure(&mut cmd);
+  // The visible browser serves DevTools on fds 3 and 4, so the session is read while it is open.
+  let (local, remote) = UnixStream::pair()?;
+  local.set_read_timeout(Some(Duration::from_secs(8)))?;
+  local.set_write_timeout(Some(Duration::from_secs(8)))?;
+  let mut cmd = Command::new("sh");
+  cmd
+    .args([
+      "-c",
+      r#"exec 3<&0 4>&0 </dev/null; exec "$@""#,
+      "lintel-login",
+    ])
+    .arg(browser);
+  for key in [
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+  ] {
+    cmd.env(key, profile.path());
+  }
+  // Ardia only starts when its engine profile is the Chromium folder in its data directory.
+  let data = profile.path().join("Chromium");
   let mut child = cmd
-    .args(["--new-window", LOGIN])
-    .stdin(Stdio::null())
+    .env("ARDIA_DATA_DIR", profile.path())
+    .arg(format!("--user-data-dir={}", data.display()))
+    .args([
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--disable-background-mode",
+      "--remote-debugging-pipe",
+      "--new-window",
+      LOGIN,
+    ])
+    .stdin(Stdio::from(std::os::fd::OwnedFd::from(remote)))
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
     .spawn()?;
+  drop(cmd);
+  let mut session = Session::new(local);
+  let mut auth = None;
   let start = Instant::now();
   loop {
     if let Some(status) = child.try_wait()? {
@@ -66,118 +81,127 @@ pub fn login(closed: impl FnOnce()) -> Result<Value> {
       let _ = child.wait();
       return Err("YouTube Music sign-in timed out".into());
     }
-    thread::sleep(Duration::from_millis(150));
+    // Cookies rotate while the page is open, so the last reading before the window closes wins.
+    if let Ok(Some(value)) = session.auth() {
+      auth = Some(value);
+    }
+    thread::sleep(Duration::from_secs(1));
   }
   closed();
-  // Only the temporary login profile is reopened, after the interactive session has ended.
-  let (local, remote) = UnixStream::pair()?;
-  local.set_read_timeout(Some(Duration::from_secs(8)))?;
-  local.set_write_timeout(Some(Duration::from_secs(8)))?;
-  let mut cmd = Command::new("sh");
-  cmd
-    .args([
-      "-c",
-      r#"exec 3<&0 4>&0 </dev/null; exec "$@""#,
-      "lintel-login",
-    ])
-    .arg(browser);
-  configure(&mut cmd);
-  let mut child = cmd
-    .args([
-      "--ozone-platform=headless",
-      "--disable-gpu",
-      "--restore-last-session",
-      "--remote-debugging-pipe",
-      ORIGIN,
-    ])
-    .stdin(Stdio::from(std::os::fd::OwnedFd::from(remote)))
-    .spawn()?;
-  drop(cmd);
-  let result = session(local);
-  let _ = child.kill();
-  let _ = child.wait();
-  result
+  auth.ok_or_else(|| "Could not load the YouTube Music session. Try signing in again".into())
 }
 
-fn session(stream: UnixStream) -> Result<Value> {
-  let mut input = BufReader::new(stream);
-  let mut id = 0;
-  let deadline = Instant::now() + Duration::from_secs(15);
-  let mut call = |method: &str, params: Value, session: Option<&str>| -> Result<Value> {
-    id += 1;
-    let mut msg = json!({"id":id,"method":method,"params":params});
-    if let Some(s) = session {
-      msg["sessionId"] = json!(s);
+struct Session {
+  stream: BufReader<UnixStream>,
+  id: u64,
+  target: String,
+  session: String,
+  signed: String,
+}
+
+impl Session {
+  fn new(stream: UnixStream) -> Self {
+    Self {
+      stream: BufReader::new(stream),
+      id: 0,
+      target: String::new(),
+      session: String::new(),
+      signed: String::new(),
     }
-    serde_json::to_writer(input.get_mut(), &msg)?;
-    input.get_mut().write_all(&[0])?;
+  }
+
+  fn call(&mut self, method: &str, params: Value, session: bool) -> Result<Value> {
+    self.id += 1;
+    let mut msg = json!({"id":self.id,"method":method,"params":params});
+    if session {
+      msg["sessionId"] = json!(self.session);
+    }
+    serde_json::to_writer(self.stream.get_mut(), &msg)?;
+    self.stream.get_mut().write_all(&[0])?;
     let mut buf = Vec::new();
-    while Instant::now() < deadline {
+    loop {
       buf.clear();
-      if input.read_until(0, &mut buf)? == 0 {
-        break;
+      if self.stream.read_until(0, &mut buf)? == 0 {
+        return Err("The sign-in browser closed".into());
       }
       buf.pop();
       let mut reply: Value = serde_json::from_slice(&buf)?;
-      if reply["id"] == id {
+      if reply["id"] == self.id {
+        if reply["error"].is_object() {
+          return Err(reply["error"]["message"].to_string().into());
+        }
         return Ok(reply["result"].take());
       }
     }
-    Err("Could not load the YouTube Music session".into())
-  };
-  let mut attached = String::new();
-  let mut session = Value::Null;
-  while Instant::now() < deadline {
-    let targets = call("Target.getTargets", json!({}), None)?;
-    for page in items(&targets["targetInfos"]).filter(|p| {
-      p["type"] == "page" && string(&p["url"]).starts_with("https://music.youtube.com/")
-    }) {
-      let target = string(&page["targetId"]);
-      if attached != target {
-        session = call(
-          "Target.attachToTarget",
-          json!({"targetId":target,"flatten":true}),
-          None,
-        )?;
-        attached = target.into();
-      }
-      let Some(s) = session["sessionId"].as_str() else {
-        continue;
-      };
-      let identity = call(
-        "Runtime.evaluate",
-        json!({
-          "expression": "location.origin === 'https://music.youtube.com' && \
-             window.ytcfg?.get('LOGGED_IN') && ({account: ytcfg.get('SESSION_INDEX') ?? 0, \
-             page: ytcfg.get('DELEGATED_SESSION_ID'), visitor: ytcfg.get('VISITOR_DATA')})",
-          "returnByValue": true
-        }),
-        Some(s),
-      )?;
-      let user = &identity["result"]["value"];
-      if !user.is_object() {
-        continue;
-      }
-      let reply = call(
-        "Network.getCookies",
-        json!({"urls":[format!("{ORIGIN}/youtubei/v1/browse")]}),
-        Some(s),
-      )?;
-      let cookies = items(&reply["cookies"])
-        .map(|c| format!("{}={}", string(&c["name"]), string(&c["value"])))
-        .collect::<Vec<_>>();
-      if cookies.iter().any(|c| c.starts_with("__Secure-3PAPISID=")) {
-        let account = user["account"]
-          .as_str()
-          .map(str::to_owned)
-          .unwrap_or_else(|| user["account"].to_string());
-        return Ok(json!({
-          "Cookie": cookies.join("; "), "X-Goog-AuthUser": account,
-          "X-Goog-PageId": user["page"], "X-Goog-Visitor-Id": user["visitor"]
-        }));
-      }
-    }
-    thread::sleep(Duration::from_millis(500));
   }
-  Err("Could not load the YouTube Music session. Try signing in again".into())
+
+  fn auth(&mut self) -> Result<Option<Value>> {
+    let targets = self.call("Target.getTargets", json!({}), false)?;
+    // Browsers may open windows of their own, so closing the signed-in tab ends the sign-in.
+    if !self.signed.is_empty()
+      && !items(&targets["targetInfos"]).any(|p| p["targetId"] == self.signed)
+    {
+      self.call("Browser.close", json!({}), false)?;
+      return Ok(None);
+    }
+    let Some(page) = items(&targets["targetInfos"])
+      .find(|p| p["type"] == "page" && string(&p["url"]).starts_with("https://music.youtube.com/"))
+    else {
+      return Ok(None);
+    };
+    let target = string(&page["targetId"]).to_owned();
+    if self.target != target {
+      let attached = self.call(
+        "Target.attachToTarget",
+        json!({"targetId":target,"flatten":true}),
+        false,
+      )?;
+      self.session = string(&attached["sessionId"]).into();
+      self.target = target;
+    }
+    let result = self.identity();
+    match result {
+      Ok(Some(_)) => self.signed.clone_from(&self.target),
+      // A detached or replaced page needs a new session on the next reading.
+      Err(_) => self.target.clear(),
+      Ok(None) => {}
+    }
+    result
+  }
+
+  fn identity(&mut self) -> Result<Option<Value>> {
+    let identity = self.call(
+      "Runtime.evaluate",
+      json!({
+        "expression": "location.origin === 'https://music.youtube.com' && \
+           window.ytcfg?.get('LOGGED_IN') && ({account: ytcfg.get('SESSION_INDEX') ?? 0, \
+           page: ytcfg.get('DELEGATED_SESSION_ID'), visitor: ytcfg.get('VISITOR_DATA')})",
+        "returnByValue": true
+      }),
+      true,
+    )?;
+    let user = &identity["result"]["value"];
+    if !user.is_object() {
+      return Ok(None);
+    }
+    let reply = self.call(
+      "Network.getCookies",
+      json!({"urls":[format!("{ORIGIN}/youtubei/v1/browse")]}),
+      true,
+    )?;
+    let cookies = items(&reply["cookies"])
+      .map(|c| format!("{}={}", string(&c["name"]), string(&c["value"])))
+      .collect::<Vec<_>>();
+    if !cookies.iter().any(|c| c.starts_with("__Secure-3PAPISID=")) {
+      return Ok(None);
+    }
+    let account = user["account"]
+      .as_str()
+      .map(str::to_owned)
+      .unwrap_or_else(|| user["account"].to_string());
+    Ok(Some(json!({
+      "Cookie": cookies.join("; "), "X-Goog-AuthUser": account,
+      "X-Goog-PageId": user["page"], "X-Goog-Visitor-Id": user["visitor"]
+    })))
+  }
 }
