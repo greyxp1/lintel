@@ -20,7 +20,6 @@ use wayland_protocols::ext::background_effect::v1::client::{
 use wayland_protocols::wp::cursor_shape::v1::client::{
   wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
-use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::Result;
@@ -129,8 +128,6 @@ impl Drop for Buffer {
 type Rect = (i32, i32, i32, i32);
 
 struct Surface {
-  /// The bar input region in the last full draw, which the backdrop leaves out of its own.
-  input: [Rect; 2],
   blur: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
   blur_size: Option<(i32, i32, bool)>,
   /// The picker card in the last committed buffer, which bounds the next damage.
@@ -229,26 +226,6 @@ impl Drop for Surface {
   }
 }
 
-/// A transparent surface over the bar's output that takes pointer and keyboard focus from the
-/// focused window, including pointer-locked games, while the bar is grabbed.
-struct Backdrop {
-  surface: wl_surface::WlSurface,
-  layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
-  viewport: wp_viewport::WpViewport,
-  buffer: wl_buffer::WlBuffer,
-  configure: Option<(i32, i32)>,
-  applied: Option<((i32, i32), [Rect; 2])>,
-}
-
-impl Drop for Backdrop {
-  fn drop(&mut self) {
-    self.viewport.destroy();
-    self.layer.destroy();
-    self.surface.destroy();
-    self.buffer.destroy();
-  }
-}
-
 pub struct Desktop {
   conn: Connection,
   queue: Option<EventQueue<Self>>,
@@ -257,12 +234,10 @@ pub struct Desktop {
   shm: wl_shm::WlShm,
   shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
   effects: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
-  viewporter: Option<wp_viewporter::WpViewporter>,
   cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
   cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
   bar: Option<Surface>,
   bar_output: Option<wl_output::WlOutput>,
-  backdrop: Option<Backdrop>,
   popup: Option<Surface>,
   picker: Option<Surface>,
   corners: HashMap<(u32, u8), Surface>,
@@ -274,7 +249,6 @@ pub struct Desktop {
   repeated_key: Option<(u32, Instant)>,
   caret_tick: Option<Instant>,
   bar_keyboard_focus: bool,
-  backdrop_keyboard_focus: bool,
   picker_keyboard_focus: bool,
   bar_on_demand: bool,
   target: Option<Layer>,
@@ -293,7 +267,6 @@ impl Desktop {
     let shm = globals.bind(&qh, 1..=1, ())?;
     let shell = globals.bind(&qh, 4..=5, ())?;
     let effects = globals.bind(&qh, 1..=1, ()).ok();
-    let viewporter = globals.bind(&qh, 1..=1, ()).ok();
     let cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
     // Version 8 reports high-resolution wheel steps.
     let _ = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=8, ());
@@ -305,12 +278,10 @@ impl Desktop {
       shm,
       shell,
       effects,
-      viewporter,
       cursor_shapes,
       cursor: None,
       bar: None,
       bar_output: None,
-      backdrop: None,
       popup: None,
       picker: None,
       corners: HashMap::new(),
@@ -322,7 +293,6 @@ impl Desktop {
       repeated_key: None,
       caret_tick: None,
       bar_keyboard_focus: false,
-      backdrop_keyboard_focus: false,
       picker_keyboard_focus: false,
       bar_on_demand: false,
       target: None,
@@ -358,76 +328,6 @@ impl Desktop {
     }
     self.target = self.target.filter(|&target| target != Layer::Bar);
     self.model.borrow_mut().bar_closed();
-  }
-
-  fn create_backdrop(&self, viewport: &wp_viewporter::WpViewporter) -> Result<Backdrop> {
-    // Niri supports viewports but does not advertise the single-pixel buffer protocol.
-    let file = memfd_create(c"lintel-backdrop", MemfdFlags::CLOEXEC)?;
-    ftruncate(&file, 4)?;
-    let pool = self.shm.create_pool(file.as_fd(), 4, &self.qh, ());
-    let buffer = pool.create_buffer(
-      0,
-      1,
-      1,
-      4,
-      wl_shm::Format::Argb8888,
-      &self.qh,
-      Layer::Backdrop,
-    );
-    pool.destroy();
-    let (surface, layer) = self.layer_surface(Layer::Backdrop, (0, 0), self.bar_output.as_ref());
-    surface.commit();
-    Ok(Backdrop {
-      viewport: viewport.get_viewport(&surface, &self.qh, ()),
-      buffer,
-      surface,
-      layer,
-      configure: None,
-      applied: None,
-    })
-  }
-
-  fn close_backdrop(&mut self) {
-    self.backdrop = None;
-    // The compositor sends no leave for a destroyed surface.
-    if std::mem::take(&mut self.backdrop_keyboard_focus) {
-      self.bar_keyboard_focus = false;
-      self.repeated_key = None;
-    }
-    self.target = self.target.filter(|&target| target != Layer::Backdrop);
-  }
-
-  /// Covers the output except where the bar takes input, so the bar stays clickable above it.
-  fn update_backdrop(&mut self) {
-    let input = self.bar.as_ref().map(|bar| bar.input).unwrap_or_default();
-    let Some(backdrop) = &mut self.backdrop else {
-      return;
-    };
-    let Some((width, height)) = backdrop.configure else {
-      return;
-    };
-    let wanted = ((width, height), input);
-    if backdrop.applied == Some(wanted) {
-      return;
-    }
-    if backdrop.applied.map(|(size, _)| size) != Some((width, height)) {
-      backdrop.viewport.set_destination(width, height);
-      backdrop.surface.attach(Some(&backdrop.buffer), 0, 0);
-      backdrop.surface.damage_buffer(0, 0, 1, 1);
-    }
-    let region = self.compositor.create_region(&self.qh, ());
-    region.add(0, 0, width, height);
-    // The bar is centered on the same output.
-    let left = (width - WIDTH) / 2;
-    for (x, y, w, h) in input {
-      if w > 0 && h > 0 {
-        region.subtract(left + x, y, w, h);
-      }
-    }
-    backdrop.surface.set_input_region(Some(&region));
-    region.destroy();
-    backdrop.surface.commit();
-    backdrop.applied = Some(wanted);
   }
 
   fn close_popup(&mut self) {
@@ -504,7 +404,6 @@ impl Desktop {
       Layer::Popup => self.popup.as_ref().map(|popup| &popup.surface),
       Layer::Picker => self.picker.as_ref().map(|picker| &picker.surface),
       Layer::Corner(name, corner) => self.corners.get(&(name, corner)).map(|mask| &mask.surface),
-      Layer::Backdrop => self.backdrop.as_ref().map(|backdrop| &backdrop.surface),
     }?;
     (current == surface).then_some(kind)
   }
@@ -543,8 +442,6 @@ impl Desktop {
         Anchor::Top | Anchor::Right,
       ),
       Layer::Picker => ("lintel-picker", Level::Overlay, full),
-      // A separate namespace keeps compositor rules for the bar, such as blur, off the output.
-      Layer::Backdrop => ("lintel-backdrop", Level::Overlay, full),
       Layer::Corner(_, corner) => {
         let vertical = if corner & 2 == 0 {
           Anchor::Top
@@ -567,7 +464,7 @@ impl Desktop {
     match kind {
       Layer::Bar => {}
       Layer::Popup => layer.set_margin(HEIGHT + 8, 16, 0, 0),
-      Layer::Picker | Layer::Backdrop => {
+      Layer::Picker => {
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
       }
@@ -594,7 +491,6 @@ impl Desktop {
     };
     surface.commit();
     Surface {
-      input: Default::default(),
       blur,
       blur_size: None,
       card: None,
@@ -661,18 +557,6 @@ impl Desktop {
   pub fn draw_pending(&mut self) -> Result<bool> {
     self.ensure_bar();
     self.update_search_focus();
-    let grabbed = self.model.borrow().bar_grabbed;
-    if grabbed && self.backdrop.is_none() && !self.outputs.is_empty() {
-      if let Some(viewporter) = &self.viewporter {
-        self.backdrop = Some(self.create_backdrop(viewporter)?);
-        // Map notifications above the new input surface, including cards already on screen.
-        if self.popup.is_some() {
-          self.close_popup();
-        }
-      }
-    } else if !grabbed && self.backdrop.is_some() {
-      self.close_backdrop();
-    }
     let popup_height = self.model.borrow().popup_height();
     // Reserve the notification layer before a drawing overlay can open above it.
     // Keep its place in the stack even when there are no cards to display.
@@ -723,11 +607,9 @@ impl Desktop {
       draw(bar, Layer::Bar)?;
       // The click that opens a panel has to focus the bar so clicking elsewhere closes it, while
       // focus from clicks that open nothing goes straight back. Niri also focuses on-demand
-      // surfaces as they map, so the bar asks for focus only once mapped. While grabbed, the
-      // backdrop keeps focus instead, so dismissing the bar returns it to the window.
+      // surfaces as they map, so the bar asks for focus only once mapped.
       let on_demand = bar.painted.is_some()
-        && !model.bar_grabbed
-        && (model.panel != ui::Panel::None || !self.bar_keyboard_focus);
+        && (model.panel != ui::Panel::None || model.bar_grabbed || !self.bar_keyboard_focus);
       if self.bar_on_demand != on_demand {
         self.bar_on_demand = on_demand;
         use zwlr_layer_surface_v1::KeyboardInteractivity;
@@ -751,7 +633,6 @@ impl Desktop {
       draw(surface, Layer::Corner(name, corner))?;
     }
     drop(model);
-    self.update_backdrop();
     self.flush()
   }
 
@@ -1069,9 +950,8 @@ impl Desktop {
       } else {
         (0, 0, 0, 0)
       };
-      surface.input = [header, panel];
       let region = compositor.create_region(qh, ());
-      for (x, y, w, h) in surface.input {
+      for (x, y, w, h) in [header, panel] {
         if w > 0 && h > 0 {
           region.add(x, y, w, h);
         }
@@ -1167,7 +1047,6 @@ impl Desktop {
       Layer::Popup => self.popup.as_mut(),
       Layer::Picker => self.picker.as_mut(),
       Layer::Corner(name, corner) => self.corners.get_mut(&(name, corner)),
-      Layer::Backdrop => None,
     }
   }
 }
@@ -1242,8 +1121,6 @@ delegate_noop!(Desktop: ignore wl_region::WlRegion);
 delegate_noop!(Desktop: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(Desktop: ignore ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1);
 delegate_noop!(Desktop: ignore ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1);
-delegate_noop!(Desktop: ignore wp_viewporter::WpViewporter);
-delegate_noop!(Desktop: ignore wp_viewport::WpViewport);
 delegate_noop!(Desktop: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(Desktop: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
@@ -1331,35 +1208,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Layer> for Desktop {
     _: &Connection,
     _: &QueueHandle<Self>,
   ) {
-    if *kind == Layer::Backdrop {
-      let Some(backdrop) = state
-        .backdrop
-        .as_mut()
-        .filter(|backdrop| backdrop.layer == *proxy)
-      else {
-        return;
-      };
-      match event {
-        zwlr_layer_surface_v1::Event::Configure {
-          serial,
-          width,
-          height,
-        } => {
-          proxy.ack_configure(serial);
-          backdrop.configure = i32::try_from(width)
-            .ok()
-            .zip(i32::try_from(height).ok())
-            .filter(|&(w, h)| w > 0 && h > 0);
-        }
-        zwlr_layer_surface_v1::Event::Closed => {
-          state.close_backdrop();
-          state.model.borrow_mut().dismiss_bar();
-          invalidate(&mut state.bar);
-        }
-        _ => {}
-      }
-      return;
-    }
     let Some(surface) = state
       .surface(*kind)
       .filter(|surface| surface.layer == *proxy)
@@ -1401,7 +1249,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Layer> for Desktop {
         Layer::Corner(name, corner) => {
           state.corners.remove(&(name, corner));
         }
-        Layer::Backdrop => {}
       },
       _ => {}
     }
@@ -1531,7 +1378,6 @@ impl Dispatch<wl_seat::WlSeat, ()> for Desktop {
         state.keyboard_repeat = None;
         state.repeated_key = None;
         state.bar_keyboard_focus = false;
-        state.backdrop_keyboard_focus = false;
         state.picker_keyboard_focus = false;
       }
       if caps.contains(wl_seat::Capability::Pointer) {
@@ -1596,18 +1442,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
       Event::Enter { surface, .. } if state.current(&surface) == Some(Layer::Bar) => {
         state.bar_keyboard_focus = true;
       }
-      // The grabbed bar cannot take focus above the exclusive backdrop, which handles its keys.
-      Event::Enter { surface, .. } if state.current(&surface) == Some(Layer::Backdrop) => {
-        state.bar_keyboard_focus = true;
-        state.backdrop_keyboard_focus = true;
-      }
       Event::Enter { surface, .. } if state.current(&surface) == Some(Layer::Picker) => {
         state.picker_keyboard_focus = true;
       }
-      Event::Leave { surface, .. }
-        if matches!(state.current(&surface), Some(Layer::Bar | Layer::Backdrop)) =>
-      {
-        state.backdrop_keyboard_focus = false;
+      Event::Leave { surface, .. } if state.current(&surface) == Some(Layer::Bar) => {
         state.bar_keyboard_focus = false;
         state.repeated_key = None;
         state.actions.push(Action::BarFocusLost);
@@ -1820,7 +1658,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
         }
         invalidate(&mut state.picker);
       }
-      Event::Button { .. } if state.target == Some(Layer::Backdrop) => {}
       Event::Button {
         button,
         state: WEnum::Value(wl_pointer::ButtonState::Pressed),

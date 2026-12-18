@@ -267,7 +267,6 @@ pub enum Layer {
   Popup,
   Picker,
   Corner(u32, u8),
-  Backdrop,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
