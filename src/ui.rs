@@ -34,7 +34,6 @@ pub const HISTORY_X: i32 = HEADER_X + WING + 8;
 pub const UTILITY_WIDTH: i32 = 40;
 pub const TRAY_X: i32 = HISTORY_X + UTILITY_WIDTH;
 pub const MUSIC_X: i32 = WIDTH - HEADER_X - WING - UTILITY_WIDTH - 8;
-pub const AUDIO_X: i32 = MUSIC_X - UTILITY_WIDTH;
 const CLOCK_WIDTH: i32 = 96;
 const CLOCK_X: i32 = (WIDTH - CLOCK_WIDTH) / 2;
 /// The recording indicator fills the gap between the tray button and the clock.
@@ -518,11 +517,10 @@ struct Hover {
 }
 
 const HOVER_DURATION: Duration = Duration::from_millis(100);
-const BUTTONS: [(Panel, i32, i32); 5] = [
+const BUTTONS: [(Panel, i32, i32); 4] = [
   (Panel::History, HISTORY_X, UTILITY_WIDTH),
   (Panel::Tray, TRAY_X, UTILITY_WIDTH),
   (Panel::Time, CLOCK_X, CLOCK_WIDTH),
-  (Panel::Music, AUDIO_X, UTILITY_WIDTH),
   (Panel::Music, MUSIC_X, UTILITY_WIDTH),
 ];
 
@@ -604,7 +602,7 @@ pub struct Model {
   pub(crate) bar_grabbed: bool,
   pub(crate) pointer_generation: u64,
   pub opacity: f64,
-  hover: [Hover; 5],
+  hover: [Hover; 4],
   sign_in_hover: Hover,
   audio_hover: [Hover; 4],
   pub playlist_epoch: u64,
@@ -1925,8 +1923,6 @@ impl Model {
   pub fn open_music_panel(&mut self, sound: bool) -> Action {
     let tab = if sound {
       MusicTab::Sound
-    } else if self.music_tab == MusicTab::Sound {
-      MusicTab::Playlists
     } else {
       self.music_tab
     };
@@ -2157,24 +2153,18 @@ impl Model {
         let recording = matches!(self.recording, Recording::Recording { .. });
         return (recording && !right).then_some(Action::StopRecording);
       }
-      let (panel, left, _) = BUTTONS
+      let (panel, _, _) = BUTTONS
         .into_iter()
         .find(|&(_, left, width)| (left..left + width).contains(&x))?;
       if right && panel == Panel::History {
         return Some(Action::ToggleDoNotDisturb);
       }
-      if panel == Panel::Music {
-        // Both the audio and the music buttons open the music panel, the first on its sound tab.
-        let sound = left == AUDIO_X;
-        if self.panel == Panel::Music && self.sound_open() == sound {
-          self.select(Panel::None);
-          return None;
-        }
-        return Some(self.open_music_panel(sound));
-      }
       if self.panel == panel {
         self.select(Panel::None);
         return None;
+      }
+      if panel == Panel::Music {
+        return Some(self.open_music_panel(false));
       }
       self.select(panel);
       return match panel {
@@ -5695,12 +5685,7 @@ fn paint_bar_header(cr: &Context, model: &Model) -> cairo::Result<()> {
       label(cr, &elapsed, (x, 12, CLOCK_X + 14 - x), 12, Semibold, Left);
     }
   }
-  icon_color(model.sound_open(), ACCENT);
-  paint_speaker(cr, f64::from(AUDIO_X + UTILITY_WIDTH / 2), 20.0)?;
-  icon_color(
-    model.panel == Panel::Music && !model.sound_open(),
-    model.music_accent(),
-  );
+  icon_color(model.panel == Panel::Music, model.music_accent());
   let music = f64::from(MUSIC_X + UTILITY_WIDTH / 2);
   cr.new_sub_path();
   cr.arc(music - 2.0, 24.0, 3.0, 0.0, TAU);
