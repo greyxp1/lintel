@@ -1814,13 +1814,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desktop {
         }
         invalidate(&mut state.picker);
       }
-      Event::Button {
-        state: WEnum::Value(wl_pointer::ButtonState::Pressed),
-        ..
-      } if state.target == Some(Layer::Backdrop) => {
-        state.model.borrow_mut().dismiss_bar();
-        invalidate(&mut state.bar);
-      }
+      Event::Button { .. } if state.target == Some(Layer::Backdrop) => {}
       Event::Button {
         button,
         state: WEnum::Value(wl_pointer::ButtonState::Pressed),
