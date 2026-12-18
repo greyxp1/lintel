@@ -441,6 +441,7 @@ pub enum Action {
   },
   MusicTab(MusicTab),
   Search(String),
+  PasteSearch,
   Playback(Playback),
   AddSong(Playlist, Song),
   DismissBar,

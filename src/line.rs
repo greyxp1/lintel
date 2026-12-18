@@ -48,14 +48,16 @@ pub fn key(text: &mut String, cursor: &mut usize, sym: u32, ctrl: bool, input: &
     keysyms::KEY_Right if ctrl => (word_end(text, at), false),
     keysyms::KEY_Right => (next(text, at), false),
     keysyms::KEY_Home => (0, false),
-    keysyms::KEY_a if ctrl => (0, false),
+    keysyms::KEY_a | keysyms::KEY_A if ctrl => (0, false),
     keysyms::KEY_End => (text.len(), false),
-    keysyms::KEY_e if ctrl => (text.len(), false),
+    keysyms::KEY_e | keysyms::KEY_E if ctrl => (text.len(), false),
+    keysyms::KEY_BackSpace if ctrl => (word_start(text, at), true),
     keysyms::KEY_BackSpace => (previous(text, at), true),
+    keysyms::KEY_Delete if ctrl => (word_end(text, at), true),
     keysyms::KEY_Delete => (next(text, at), true),
-    keysyms::KEY_w if ctrl => (word_start(text, at), true),
-    keysyms::KEY_u if ctrl => (0, true),
-    keysyms::KEY_k if ctrl => (text.len(), true),
+    keysyms::KEY_w | keysyms::KEY_W if ctrl => (word_start(text, at), true),
+    keysyms::KEY_u | keysyms::KEY_U if ctrl => (0, true),
+    keysyms::KEY_k | keysyms::KEY_K if ctrl => (text.len(), true),
     _ if !ctrl && !input.is_empty() && !input.chars().any(char::is_control) => {
       insert(text, cursor, input);
       return true;

@@ -1664,6 +1664,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
         let symbol = keyboard.key_get_one_sym(code);
         let repeatable = keyboard.get_keymap().key_repeats(code);
         let ctrl = keyboard.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
+        let shift = keyboard.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE);
         let raw = symbol.raw();
         if raw == xkb::keysyms::KEY_Escape {
           state.actions.push(Action::DismissBar);
@@ -1714,6 +1715,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
               .actions
               .push(Action::Search(model.search_query.trim().to_owned()));
           }
+        } else if ((matches!(raw, xkb::keysyms::KEY_v | xkb::keysyms::KEY_V) && ctrl)
+          || (raw == xkb::keysyms::KEY_Insert && shift))
+          && state.model.borrow().search_keyboard()
+        {
+          state.actions.push(Action::PasteSearch);
         } else if state.edit_search_key(key) {
           state.repeated_key = state
             .keyboard_repeat

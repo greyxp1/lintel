@@ -358,6 +358,29 @@ fn run() -> Result<()> {
           Action::MusicTab(MusicTab::Sound) => watch_audio(display),
           Action::MusicTab(_) => fetch_small_covers(display),
           Action::Search(query) => search_music(query, display),
+          Action::PasteSearch => {
+            background(
+              display,
+              || process::run("wl-paste", &["--no-newline", "--type", "text"], None),
+              |display, result| {
+                let Ok(text) = result else { return };
+                let text = String::from_utf8_lossy(&text).replace(char::is_control, " ");
+                let mut state = display.model.borrow_mut();
+                if !state.search_keyboard() {
+                  return;
+                }
+                let previous = state.search_query.len();
+                let search = &mut *state;
+                line::insert(&mut search.search_query, &mut search.search_cursor, &text);
+                if state.search_query.len() != previous {
+                  state.search_edited();
+                  state.search_cursor_visible = true;
+                  drop(state);
+                  display.refresh();
+                }
+              },
+            );
+          }
           Action::Catalog => {
             fetch_small_covers(display);
             display.refresh();
