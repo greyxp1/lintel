@@ -1899,15 +1899,18 @@ impl Model {
   }
 
   pub fn search_edited(&mut self) {
+    let query = self.search_query.trim();
+    if !query.is_empty() && self.browser.search_query() == Some(query) {
+      return;
+    }
     self.search_row = None;
     self.search_revision = self.search_revision.wrapping_add(1);
-    let keep = !self.search_query.trim().is_empty();
+    let keep = !query.is_empty();
     self.browser.clear_search(self.scroll, keep);
     self.search_status = None;
     self.add_feedback = None;
     self.scroll = Scroll::default();
-    self.search_pending =
-      (!self.search_query.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(140));
+    self.search_pending = keep.then(|| Instant::now() + Duration::from_millis(140));
   }
 
   pub fn music_tab_shortcut(&mut self, index: usize) -> Option<Action> {

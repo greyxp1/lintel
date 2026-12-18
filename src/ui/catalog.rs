@@ -109,6 +109,13 @@ impl Browser {
     }
   }
 
+  pub(super) fn search_query(&self) -> Option<&str> {
+    match self.history.get(self.cursor) {
+      Some((_, Source::Search(query))) => Some(query.as_str()),
+      _ => None,
+    }
+  }
+
   fn playlist(&self) -> Option<&str> {
     match &self.history.get(self.cursor)?.1 {
       Source::Browse(id) if id.starts_with("VL") => Some(id),
@@ -214,15 +221,20 @@ impl Model {
     if !b.stale {
       b.rows.clear();
     }
-    self.search_query = match &b.history[b.cursor].1 {
-      Source::Search(q) => q.clone(),
+    match &b.history[b.cursor].1 {
+      Source::Search(q) => {
+        if self.search_query.trim() != q {
+          self.search_query = q.clone();
+          self.search_cursor = self.search_query.len();
+        }
+      }
       _ => {
         // Only browsed pages slide in, since sliding would shake the search field.
         self.list_started = Some(Instant::now());
-        String::new()
+        self.search_query.clear();
+        self.search_cursor = 0;
       }
-    };
-    self.search_cursor = self.search_query.len();
+    }
     Action::Catalog
   }
 
@@ -465,7 +477,7 @@ pub(super) fn paint(cr: &Context, m: &Model, clip: (i32, i32, i32, i32)) -> cair
   if let Some(status) = m
     .search_status
     .as_deref()
-    .or((b.loading && b.rows.is_empty()).then_some("Loading…"))
+    .or(((b.loading || m.search_pending.is_some()) && b.rows.is_empty()).then_some("Loading…"))
   {
     color(cr, DIM, 1.);
     label(cr, status, (left, RESULTS_Y, width), 13, Normal, Left);
