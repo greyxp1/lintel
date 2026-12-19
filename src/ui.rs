@@ -1,4 +1,5 @@
 mod catalog;
+mod github;
 use crate::media::Playback;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -142,6 +143,7 @@ pub struct Notice {
   pub popup: bool,
   pub seen: bool,
   pub image: Option<ImageSurface>,
+  pub github: Option<crate::github::Info>,
   pub transient: bool,
   pub resident: bool,
   /// Mirrors an upstream inbox item, which only leaves Lintel once it leaves the inbox.
@@ -4599,9 +4601,20 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
         fill_round(cr, rect, 6.0, ACCENT, 0.12)?;
       }
       if !notice.seen {
-        color(cr, ACCENT, 1.0);
+        color(
+          cr,
+          if notice.github.is_some() {
+            0x89b4fa
+          } else {
+            ACCENT
+          },
+          1.0,
+        );
         cr.arc(f64::from(left + 2), f64::from(y + 8), 2.5, 0.0, TAU);
         cr.fill()?;
+      }
+      if let Some(info) = notice.github {
+        return github::row(cr, notice, info, left + 12, dismiss_x + POPUP_CLOSE_SIZE, y);
       }
       let text_x = if let Some(icon) = &notice.image {
         picture(cr, Some(icon), left + 12, y + 2, 27, "")?;

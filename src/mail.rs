@@ -135,6 +135,7 @@ fn sync(
         body: sender,
         seen: false,
         image: None,
+        github: None,
         open: Box::new(|| inbox::open_url("https://mail.google.com/mail/u/0/#inbox")),
         popup: last_uid.is_some_and(|last| uid > last),
       };

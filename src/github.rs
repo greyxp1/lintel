@@ -39,6 +39,7 @@ struct Thread {
 
 #[derive(Clone, Deserialize)]
 struct Subject {
+  r#type: String,
   title: String,
   url: Option<String>,
   latest_comment_url: Option<String>,
@@ -95,6 +96,7 @@ fn poll(send: &async_channel::Sender<Event>) {
           }
           // Only unread threads that changed since they were last seen pop up, and the very
           // first poll keeps the existing backlog quiet.
+          let mut runs = HashMap::new();
           for thread in threads.iter().rev() {
             let unchanged = shown.get(&thread.id).is_some_and(|(updated_at, unread)| {
               *updated_at == thread.updated_at && *unread == thread.unread
@@ -112,7 +114,7 @@ fn poll(send: &async_channel::Sender<Event>) {
               .is_none_or(|seen| *seen < thread.updated_at);
             let popup = seeded && thread.unread && after_cutoff && changed;
             if send
-              .send_blocking(update(thread, popup, &mut avatars))
+              .send_blocking(update(thread, popup, &mut avatars, &mut runs))
               .is_err()
             {
               return;
@@ -159,33 +161,141 @@ fn trim(seen: &mut BTreeMap<String, String>) {
   seen.extend(entries);
 }
 
-fn update(thread: &Thread, popup: bool, avatars: &mut HashMap<String, Option<Art>>) -> Event {
-  let url = &thread.repository.owner.avatar_url;
+#[derive(Clone, Copy)]
+pub enum Icon {
+  Pull,
+  Draft,
+  Merged,
+  Closed,
+  Issue,
+  Completed,
+  Unplanned,
+  Failed,
+  Passed,
+  Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub struct Info {
+  pub icon: Icon,
+  pub updated: i64,
+}
+
+fn timestamp(time: &str) -> i64 {
+  glib::DateTime::from_iso8601(time, None).map_or(0, |date| date.to_unix())
+}
+
+fn api(path: &str) -> serde_json::Value {
+  gh(&["api", path])
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+    .unwrap_or_default()
+}
+
+fn issue_icon(issue: &serde_json::Value) -> Icon {
+  let pull = &issue["pull_request"];
+  match (pull.is_object(), issue["state"].as_str()) {
+    (true, _) if pull["merged_at"].is_string() => Icon::Merged,
+    (true, Some("closed")) => Icon::Closed,
+    (true, Some("open")) if issue["draft"] == true => Icon::Draft,
+    (true, Some("open")) => Icon::Pull,
+    (false, Some("closed")) if issue["state_reason"] == "not_planned" => Icon::Unplanned,
+    (false, Some("closed")) => Icon::Completed,
+    (false, Some("open")) => Icon::Issue,
+    _ => Icon::Unknown,
+  }
+}
+
+fn update(
+  thread: &Thread,
+  popup: bool,
+  avatars: &mut HashMap<String, Option<Art>>,
+  runs: &mut HashMap<String, serde_json::Value>,
+) -> Event {
+  let repo = &thread.repository;
+  let subject = &thread.subject;
+  let mut repository = repo.html_url.clone();
+  let mut context = repo.full_name.clone();
+  let updated = timestamp(&thread.updated_at);
+  let mut icon = Icon::Unknown;
+  let mut avatar_url = None;
+  let issue;
+  if matches!(subject.r#type.as_str(), "Issue" | "PullRequest")
+    && let Some(number) = subject
+      .url
+      .as_deref()
+      .and_then(|url| url.rsplit('/').next()?.parse::<u64>().ok())
+  {
+    context.push_str(&format!(" #{number}"));
+    // The issues endpoint includes merge and draft status for pull requests too.
+    issue = api(&format!("repos/{}/issues/{number}", repo.full_name));
+    icon = issue_icon(&issue);
+    avatar_url = issue["user"]["avatar_url"].as_str();
+  } else if subject.r#type == "CheckSuite"
+    && let Some((name, result)) = subject.title.split_once(" workflow run ")
+  {
+    let conclusion = match result.split_whitespace().next() {
+      Some("failed") => {
+        icon = Icon::Failed;
+        "failure"
+      }
+      Some("succeeded") => {
+        icon = Icon::Passed;
+        "success"
+      }
+      _ => "",
+    };
+    repository.push_str("/actions");
+    // CheckSuite notifications have no run ID. Only link an unambiguous nearby run.
+    let recent = runs
+      .entry(repo.full_name.clone())
+      .or_insert_with(|| api(&format!("repos/{}/actions/runs", repo.full_name)));
+    let mut matches = recent["workflow_runs"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .filter(|run| {
+        run["name"] == name
+          && run["conclusion"] == conclusion
+          && run["head_branch"]
+            .as_str()
+            .is_some_and(|branch| result.ends_with(&format!(" for {branch} branch")))
+          && run["updated_at"]
+            .as_str()
+            .is_some_and(|time| timestamp(time).abs_diff(updated) <= 120)
+      });
+    if let Some(run) = matches.next()
+      && matches.next().is_none()
+      && let Some(link) = run["html_url"].as_str()
+      && let Some(number) = run["run_number"].as_u64()
+    {
+      context.push_str(&format!(" – {name} #{number}"));
+      repository = link.to_owned();
+      avatar_url = run["actor"]["avatar_url"].as_str();
+    }
+  }
+  let url = avatar_url.unwrap_or(&repo.owner.avatar_url);
   if avatars.len() >= 64 && !avatars.contains_key(url) {
     avatars.clear();
   }
   let avatar = avatars
-    .entry(url.clone())
+    .entry(url.to_owned())
     .or_insert_with(|| {
       let separator = if url.contains('?') { '&' } else { '?' };
       crate::media::artwork(&format!("{url}{separator}s=96"), 48)
     })
     .clone();
-  let reason = match thread.reason.as_str() {
-    "assign" => "assigned".to_owned(),
-    "ci_activity" => "CI activity".to_owned(),
-    "manual" => "subscribed".to_owned(),
-    "author" => "your thread".to_owned(),
-    reason => reason.replace('_', " "),
-  };
+  let reason = thread.reason.replace('_', " ");
   let links = Links {
-    subject: thread.subject.clone(),
-    repository: thread.repository.html_url.clone(),
+    subject: subject.clone(),
+    repository,
   };
   Event::Item {
     key: format!("{PREFIX}{}", thread.id),
     title: thread.subject.title.chars().take(256).collect(),
-    body: format!("{}: {reason}", thread.repository.full_name),
+    body: format!("{context}  {reason}"),
+    github: Some(Info { icon, updated }),
     open: Box::new(move || {
       let links = links.clone();
       inbox::spawn("github-open", move || inbox::open_url(&web_url(&links)));
