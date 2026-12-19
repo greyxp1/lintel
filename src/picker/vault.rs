@@ -7,8 +7,7 @@ use serde::Deserialize;
 
 use super::Haystack;
 use crate::media::{Art, decode_art};
-use crate::pinentry::{Prompt, Socket};
-use crate::process::{copy, download, output, run};
+use crate::process::{copy, download, run};
 
 // Typing starts once the compositor confirms the unmap, or after this if it never does.
 const UNMAP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -47,13 +46,8 @@ pub fn unlocked() -> bool {
     .is_ok_and(|status| status.success())
 }
 
-/// Runs `rbw unlock` with its pinentry routed to `prompts`.
-pub fn unlock(prompts: &async_channel::Sender<Prompt>) -> Result<(), String> {
-  let socket =
-    Socket::bind().map_err(|error| format!("Could not open the unlock prompt: {error}"))?;
-  let mut rbw = Command::new("rbw");
-  rbw.arg("unlock").env("PINENTRY_USER_DATA", socket.route());
-  socket.serve(prompts, || output(rbw, None)).map(drop)
+pub fn unlock() -> Result<(), String> {
+  run("rbw", &["unlock"], None).map(drop)
 }
 
 pub fn sync() {

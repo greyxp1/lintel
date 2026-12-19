@@ -44,7 +44,6 @@ Usage: lintel [OPTIONS]
        lintel volume up|down
        lintel record toggle|replay
        lintel picker apps|clipboard|passwords [--search QUERY]
-       lintel pinentry [enroll|clear]
 
 Options:
   --playlist NAME=ID     Pin a YouTube Music playlist (repeatable)
@@ -114,19 +113,6 @@ fn run() -> Result<()> {
       return Err("record takes one argument".into());
     }
     return services::shell_call(method, None);
-  }
-  if args.peek().is_some_and(|arg| arg == "pinentry") {
-    let command = args.nth(1);
-    return match command.as_deref() {
-      Some("enroll" | "clear") if args.next().is_some() => {
-        Err("pinentry takes one subcommand".into())
-      }
-      Some("enroll") => pinentry::enroll(),
-      Some("clear") => pinentry::clear(),
-      None => pinentry::run(),
-      Some(option) if option.starts_with('-') => pinentry::run(),
-      Some(_) => Err("unknown pinentry subcommand".into()),
-    };
   }
   if args.peek().is_some_and(|arg| arg == "picker") {
     let mode = args.nth(1).ok_or("expected apps, clipboard or passwords")?;

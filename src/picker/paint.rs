@@ -249,12 +249,7 @@ pub fn paint(cr: &Context, picker: &Picker, opacity: f64) -> cairo::Result<()> {
   if matches!(view.step, Step::Wipe) {
     return wipe(cr, &card);
   }
-  if let Some(prompt) = &view.prompt {
-    color(cr, ERROR, 1.0);
-    message_at(cr, &card, &prompt.error, -30, 2);
-    color(cr, DIM, 1.0);
-    message_at(cr, &card, &prompt.desc, 0, 3);
-  } else if let Status::Failed(error) = &view.status {
+  if let Status::Failed(error) = &view.status {
     message(cr, &card, error, ERROR);
   } else if view.matches.is_empty() {
     let searching = !view.query.is_empty();
@@ -286,11 +281,7 @@ fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
   let field_width = card.width - 2 * PAD;
   fill_round(cr, (PAD, PAD, field_width, FIELD), 10.0, 0x313244, 0.9)?;
   color(cr, DIM, 1.0);
-  if view.prompt.is_some() {
-    lock_symbol(cr, PAD + 20, PAD + FIELD / 2)?;
-  } else {
-    search_symbol(cr, PAD + 20, PAD + FIELD / 2)?;
-  }
+  search_symbol(cr, PAD + 20, PAD + FIELD / 2)?;
   let mut right = PAD + field_width - 14;
   // Clipboard shortcuts are shown until typing needs the room.
   if view.mode == Mode::Clipboard
@@ -304,32 +295,26 @@ fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
     pangocairo::functions::show_layout(cr, &layout);
     right -= 12;
   }
-  let (placeholder, text, cursor) = match &view.prompt {
-    Some(prompt) => {
-      let dots = "•".repeat(prompt.input.chars());
-      let end = dots.len();
-      (prompt.prompt.clone(), dots, end)
-    }
-    None => (
-      match (&view.step, view.mode) {
-        (Step::Actions(login, ..), _) => format!("Choose an action for {}", login.name),
-        (_, Mode::Apps) => "Search applications".into(),
-        (_, Mode::Clipboard) => "Search clipboard".into(),
-        (_, Mode::Passwords) => "Search passwords".into(),
-      },
-      view.query.clone(),
-      view.cursor,
-    ),
+  let placeholder = match (&view.step, view.mode) {
+    (Step::Actions(login, ..), _) => format!("Choose an action for {}", login.name),
+    (_, Mode::Apps) => "Search applications".into(),
+    (_, Mode::Clipboard) => "Search clipboard".into(),
+    (_, Mode::Passwords) => "Search passwords".into(),
   };
-  let empty = text.is_empty();
-  let layout = text_layout(cr, if empty { &placeholder } else { &text }, 16, Normal);
+  let empty = view.query.is_empty();
+  let layout = text_layout(
+    cr,
+    if empty { &placeholder } else { &view.query },
+    16,
+    Normal,
+  );
   let (_, extents) = layout.pixel_extents();
   let x = PAD + 40;
   let width = right - x;
   let caret = if empty {
     0
   } else {
-    layout.cursor_pos(cursor as i32).0.x() / pango::SCALE
+    layout.cursor_pos(view.cursor as i32).0.x() / pango::SCALE
   };
   let scroll = f64::from((caret - width + 2).max(0));
   let y = f64::from(PAD + (FIELD - extents.height()) / 2);

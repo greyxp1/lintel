@@ -17,7 +17,6 @@ use xkbcommon::xkb::keysyms;
 pub use paint::{RADIUS, paint, size};
 
 use crate::background;
-use crate::pinentry::Prompt;
 use crate::scroll::{Delta, Scroll};
 use crate::services::{DEFAULT_TIMEOUT, Services};
 use crate::ui::{Model, Notice, image};
@@ -61,10 +60,6 @@ pub struct Key<'a> {
 }
 
 impl Key<'_> {
-  fn printable(&self) -> bool {
-    !self.ctrl && !self.alt && !self.text.is_empty() && !self.text.chars().any(char::is_control)
-  }
-
   fn paste(&self) -> bool {
     match self.sym {
       keysyms::KEY_v => self.ctrl,
@@ -117,8 +112,6 @@ struct View {
   hover: Option<usize>,
   step: Step,
   status: Status,
-  /// A pinentry request from `rbw unlock`, cancelled when dropped.
-  prompt: Option<Prompt>,
 }
 
 impl View {
@@ -129,7 +122,7 @@ impl View {
   }
 
   fn rows_visible(&self) -> bool {
-    self.prompt.is_none() && !matches!(self.status, Status::Failed(_)) && !self.matches.is_empty()
+    !matches!(self.status, Status::Failed(_)) && !self.matches.is_empty()
   }
 
   fn selected_row(&self) -> Option<usize> {
@@ -226,7 +219,6 @@ impl Picker {
       scroll: Scroll::default(),
       hover: None,
       step: Step::List,
-      prompt: None,
       status: if ready {
         Status::Ready
       } else {
@@ -400,24 +392,6 @@ impl Picker {
     let Some(view) = &mut self.view else {
       return (false, None);
     };
-    if let Some(prompt) = &mut view.prompt {
-      let input = &mut prompt.input;
-      match sym {
-        keysyms::KEY_Escape => self.close(),
-        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
-          if let Some(prompt) = view.prompt.take() {
-            prompt.submit();
-          }
-        }
-        keysyms::KEY_BackSpace => input.pop(),
-        keysyms::KEY_u if key.ctrl => input.clear(),
-        _ if key.printable() => {
-          input.push(key.text);
-        }
-        _ => return (false, None),
-      }
-      return (true, None);
-    }
     let list = matches!(view.step, Step::List);
     let clipboard = list && view.mode == Mode::Clipboard;
     let empty = view.query.is_empty();
@@ -948,21 +922,9 @@ impl Controller {
       if !locked {
         return;
       }
-      let (prompts, requests) = async_channel::unbounded();
-      let asking = controller.clone();
-      MainContext::default().spawn_local(async move {
-        while let Ok(prompt) = requests.recv().await {
-          // A prompt for a closed session is dropped, which cancels it.
-          asking.update(session, |picker| {
-            if let Some(view) = &mut picker.view {
-              view.prompt = Some(prompt);
-            }
-          });
-        }
-      });
       background(
         &controller,
-        move || vault::unlock(&prompts),
+        vault::unlock,
         move |controller, result| match result {
           Ok(()) => controller.list_logins(session),
           Err(error) => {
