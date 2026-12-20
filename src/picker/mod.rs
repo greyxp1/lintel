@@ -1,17 +1,13 @@
 mod apps;
 mod clipboard;
 mod paint;
-pub mod vault;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
 use std::time::Instant;
 
 use cairo::ImageSurface;
-use gio::glib::MainContext;
 use xkbcommon::xkb::keysyms;
 
 pub use paint::{RADIUS, paint, size};
@@ -25,7 +21,6 @@ use crate::ui::{Model, Notice, image};
 pub enum Mode {
   Apps,
   Clipboard,
-  Passwords,
 }
 
 impl Mode {
@@ -33,7 +28,6 @@ impl Mode {
     match name {
       "apps" => Some(Self::Apps),
       "clipboard" => Some(Self::Clipboard),
-      "passwords" => Some(Self::Passwords),
       _ => None,
     }
   }
@@ -44,8 +38,6 @@ pub enum Command {
   Delete,
   /// Inserts the clipboard text into the query.
   Paste,
-  /// Runs a vault action by its index in `vault::ACTIONS`.
-  Perform(usize),
   Previews,
   /// Renders icons and previews again for a new output scale.
   Scale,
@@ -86,8 +78,6 @@ const IMAGE_BUDGET: u64 = 96 << 20;
 
 enum Step {
   List,
-  /// The chosen login with the list query and selection to restore.
-  Actions(vault::Login, String, usize),
   Wipe,
 }
 
@@ -95,7 +85,6 @@ enum Step {
 enum Status {
   Ready,
   Loading,
-  Unlocking,
   Failed(String),
 }
 
@@ -138,14 +127,12 @@ impl View {
 enum Item {
   App(String),
   Clip(u64),
-  Login(String),
 }
 
 #[derive(Default)]
 pub struct Picker {
   view: Option<View>,
   session: u64,
-  unmapped: Option<mpsc::Sender<()>>,
   pub scale: i32,
   apps: Vec<apps::App>,
   apps_loading: bool,
@@ -165,34 +152,15 @@ pub struct Picker {
   /// Full text of entries, which `cliphist list` shortens to one line.
   texts: HashMap<u64, String>,
   texts_pending: HashSet<u64>,
-  logins: Vec<vault::Login>,
-  favicons: HashMap<String, ImageSurface>,
-  favicons_pending: HashSet<String>,
-  /// Hosts without an icon, while failed requests are retried the next time the vault loads.
-  favicons_missing: HashSet<String>,
-  favicon_size: i32,
 }
 
 impl Picker {
-  pub fn pending_unmap(&self) -> Option<u64> {
-    self.unmapped.as_ref().map(|_| self.session)
-  }
-
-  pub fn unmapped(&mut self, session: u64) {
-    if self.session == session
-      && let Some(waiter) = self.unmapped.take()
-    {
-      let _ = waiter.send(());
-    }
-  }
-
   pub fn visible(&self) -> bool {
     self.view.is_some()
   }
 
   pub fn close(&mut self) {
     self.view = None;
-    self.unmapped = None;
     self.session += 1;
   }
 
@@ -200,14 +168,10 @@ impl Picker {
     let ready = match mode {
       Mode::Apps => !self.apps.is_empty(),
       Mode::Clipboard => self.clips_loaded,
-      Mode::Passwords => false,
     };
-    match mode {
-      Mode::Apps if self.launches.is_none() => self.launches = Some(apps::Launches::load()),
-      Mode::Passwords => self.logins.clear(),
-      _ => {}
+    if mode == Mode::Apps && self.launches.is_none() {
+      self.launches = Some(apps::Launches::load());
     }
-    self.unmapped = None;
     self.session += 1;
     self.view = Some(View {
       mode,
@@ -276,8 +240,7 @@ impl Picker {
     match (&view.step, view.mode) {
       (Step::List, Mode::Apps) => Some(Item::App(self.apps.get(index)?.id.clone())),
       (Step::List, Mode::Clipboard) => Some(Item::Clip(self.clips.get(index)?.id)),
-      (Step::List, Mode::Passwords) => Some(Item::Login(self.logins.get(index)?.id.clone())),
-      _ => None,
+      (Step::Wipe, _) => None,
     }
   }
 
@@ -289,7 +252,6 @@ impl Picker {
     view.matches.iter().position(|&index| match item {
       Item::App(id) => self.apps.get(index).is_some_and(|app| app.id == *id),
       Item::Clip(id) => self.clips.get(index).is_some_and(|clip| clip.id == *id),
-      Item::Login(id) => self.logins.get(index).is_some_and(|login| login.id == *id),
     })
   }
 
@@ -303,12 +265,6 @@ impl Picker {
     };
     view.matches = match (&view.step, view.mode) {
       (Step::Wipe, _) => Vec::new(),
-      (Step::Actions(..), _) => {
-        let actions = vault::ACTIONS.map(|(_, name)| Haystack::new([(name, 1, true)]));
-        ranked(&view.query, actions.iter().map(|action| (action, 0)))
-      }
-      // Entry names stay hidden until the vault is known to be unlocked.
-      (_, Mode::Passwords) if view.status != Status::Ready => Vec::new(),
       (_, Mode::Apps) => {
         let launches = self.launches.as_ref();
         let rank = |app: &apps::App| launches.map_or(0, |launches| launches.rank(&app.id));
@@ -318,10 +274,6 @@ impl Picker {
         )
       }
       (_, Mode::Clipboard) => ranked(&view.query, self.clips.iter().map(|clip| (&clip.search, 0))),
-      (_, Mode::Passwords) => ranked(
-        &view.query,
-        self.logins.iter().map(|login| (&login.search, 0)),
-      ),
     };
     view.hover = None;
     if keep {
@@ -352,13 +304,6 @@ impl Picker {
     };
     match std::mem::replace(&mut view.step, Step::List) {
       Step::List => self.close(),
-      Step::Actions(login, query, selected) => {
-        view.set_query(query);
-        self.refilter(false);
-        // A vault sync may have reordered the list while the actions were shown.
-        let row = self.row_of(&Item::Login(login.id)).unwrap_or(selected);
-        self.select(row as isize);
-      }
       Step::Wipe => self.refilter(true),
     }
   }
@@ -427,12 +372,6 @@ impl Picker {
           view.step = Step::Wipe;
           view.hover = None;
           true
-        }
-        keysyms::KEY_1..=keysyms::KEY_4 if key.alt && view.mode == Mode::Passwords => {
-          return (
-            false,
-            Some(Command::Perform((sym - keysyms::KEY_1) as usize)),
-          );
         }
         _ => {
           let text = if key.alt { "" } else { key.text };
@@ -632,7 +571,6 @@ impl Controller {
       match mode {
         Mode::Apps => self.load_apps(),
         Mode::Clipboard => self.load_clips(),
-        Mode::Passwords => self.load_logins(),
       }
     }
     (self.refresh)();
@@ -644,12 +582,10 @@ impl Controller {
       Command::Activate => self.activate(),
       Command::Delete => self.delete(),
       Command::Paste => self.paste(),
-      Command::Perform(index) => self.perform(index),
       Command::Previews => self.previews(),
       Command::Scale => {
         self.load_apps();
         self.previews();
-        self.favicons();
       }
     }
   }
@@ -671,12 +607,6 @@ impl Controller {
         drop(model);
         (self.refresh)();
         self.attempt("Could not wipe clipboard history", true, clipboard::wipe);
-      }
-      (Step::Actions(..), _) => {
-        if let Some(index) = selected {
-          drop(model);
-          self.perform(index);
-        }
       }
       (Step::List, Mode::Apps) => {
         let Some(app) = selected.and_then(|index| picker.apps.get(index)) else {
@@ -713,46 +643,7 @@ impl Controller {
           clipboard::select(id)
         });
       }
-      (Step::List, Mode::Passwords) => {
-        let Some(login) = selected.and_then(|index| picker.logins.get(index)) else {
-          return;
-        };
-        let query = view.set_query(String::new());
-        view.step = Step::Actions(login.clone(), query, view.selected);
-        picker.refilter(false);
-        drop(model);
-        (self.refresh)();
-      }
     }
-  }
-
-  /// Runs vault action `index` on the login whose actions are shown or that is selected.
-  fn perform(self: &Rc<Self>, index: usize) {
-    let mut model = self.model.borrow_mut();
-    let picker = &mut model.picker;
-    let Some(view) = picker
-      .view
-      .as_ref()
-      .filter(|view| view.mode == Mode::Passwords)
-    else {
-      return;
-    };
-    let login = match &view.step {
-      Step::Actions(login, ..) => Some(login),
-      _ => view.selected_row().and_then(|row| picker.logins.get(row)),
-    };
-    let (Some(login), Some(&(action, _))) = (login, vault::ACTIONS.get(index)) else {
-      return;
-    };
-    let id = login.id.clone();
-    picker.close();
-    let (unmapped, wait) = mpsc::channel();
-    picker.unmapped = Some(unmapped);
-    drop(model);
-    (self.refresh)();
-    self.attempt("Password picker", false, move || {
-      vault::perform(action, &id, &wait)
-    });
   }
 
   /// Reads text from the clipboard into the query of the picker session that asked for it.
@@ -911,89 +802,6 @@ impl Controller {
     });
   }
 
-  fn load_logins(self: &Rc<Self>) {
-    let session = self.model.borrow().picker.session;
-    background(self, vault::unlocked, move |controller, unlocked| {
-      if unlocked {
-        controller.list_logins(session);
-        return;
-      }
-      let locked = controller.update(session, |picker| picker.set_status(Status::Unlocking));
-      if !locked {
-        return;
-      }
-      background(
-        &controller,
-        vault::unlock,
-        move |controller, result| match result {
-          Ok(()) => controller.list_logins(session),
-          Err(error) => {
-            controller.update(session, |picker| {
-              picker.set_status(Status::Failed(format!(
-                "Could not unlock the vault: {error}"
-              )));
-            });
-          }
-        },
-      );
-    });
-  }
-
-  /// Shows the cached list first and replaces it once `rbw sync` finishes.
-  fn list_logins(self: &Rc<Self>, session: u64) {
-    // Whether the synced list was applied, so the cached one cannot override it.
-    let synced = Rc::new(Cell::new(false));
-    for sync in [false, true] {
-      let synced = synced.clone();
-      background(
-        self,
-        move || {
-          if sync {
-            vault::sync();
-          }
-          vault::list()
-        },
-        move |controller, result| {
-          if synced.get() {
-            return;
-          }
-          controller.update(session, |picker| match result {
-            Ok(logins) => {
-              synced.set(sync);
-              picker.reload(|picker| {
-                picker.logins = logins;
-                picker.status(Status::Ready);
-              });
-            }
-            Err(error) if !sync => {
-              if picker
-                .view
-                .as_ref()
-                .is_some_and(|view| view.status != Status::Ready)
-              {
-                picker.set_status(Status::Failed(error));
-              }
-            }
-            Err(_) => {}
-          });
-          controller.favicons();
-        },
-      );
-    }
-  }
-
-  /// Applies a vault result only while the picker session that requested it is open.
-  fn update(&self, session: u64, change: impl FnOnce(&mut Picker)) -> bool {
-    let mut model = self.model.borrow_mut();
-    if model.picker.session != session || !model.picker.showing(Mode::Passwords) {
-      return false;
-    }
-    change(&mut model.picker);
-    drop(model);
-    (self.refresh)();
-    true
-  }
-
   /// Decodes the clipboard images and text the picker shows, sharp at the output scale.
   fn previews(self: &Rc<Self>) {
     let mut model = self.model.borrow_mut();
@@ -1061,82 +869,6 @@ impl Controller {
         controller.previews();
       },
     );
-  }
-
-  /// Loads website icons for vault entries, from the disk cache or the Bitwarden icon service.
-  fn favicons(self: &Rc<Self>) {
-    let mut model = self.model.borrow_mut();
-    let picker = &mut model.picker;
-    if !picker.showing(Mode::Passwords) {
-      return;
-    }
-    let size = paint::FAVICON * picker.scale.max(1);
-    if picker.favicon_size != size {
-      picker.favicons.clear();
-      picker.favicons_pending.clear();
-      picker.favicons_missing.clear();
-      picker.favicon_size = size;
-    }
-    let hosts: Vec<String> = picker
-      .logins
-      .iter()
-      .filter_map(|login| login.host.clone())
-      .filter(|host| {
-        !picker.favicons.contains_key(host)
-          && !picker.favicons_missing.contains(host)
-          && picker.favicons_pending.insert(host.clone())
-      })
-      .collect();
-    drop(model);
-    if hosts.is_empty() {
-      return;
-    }
-    let (send, receive) = async_channel::unbounded();
-    let queue = Arc::new(Mutex::new(hosts.into_iter()));
-    // A few parallel requests keep a large vault quick without flooding the service.
-    for _ in 0..4 {
-      let (queue, send) = (queue.clone(), send.clone());
-      thread::spawn(move || {
-        while let Some(host) = queue.lock().ok().and_then(|mut queue| queue.next()) {
-          let art = vault::favicon(&host, size as u32);
-          if send.send_blocking((host, art)).is_err() {
-            break;
-          }
-        }
-      });
-    }
-    drop(send);
-    let controller = self.clone();
-    MainContext::default().spawn_local(async move {
-      while let Ok(first) = receive.recv().await {
-        let mut model = controller.model.borrow_mut();
-        let picker = &mut model.picker;
-        if picker.favicon_size != size {
-          return;
-        }
-        // Icons read from the disk cache arrive together and are painted at once.
-        for (host, art) in
-          std::iter::once(first).chain(std::iter::from_fn(|| receive.try_recv().ok()))
-        {
-          picker.favicons_pending.remove(&host);
-          let icon = match art {
-            vault::Favicon::Found(art) => image(art),
-            vault::Favicon::Missing => None,
-            vault::Favicon::Unreachable => continue,
-          };
-          if let Some(icon) = icon {
-            picker.favicons.insert(host, icon);
-          } else {
-            picker.favicons_missing.insert(host);
-          }
-        }
-        let showing = picker.showing(Mode::Passwords);
-        drop(model);
-        if showing {
-          (controller.refresh)();
-        }
-      }
-    });
   }
 
   /// Runs `work` in the background and reports its error, reloading the clipboard when `reload`.

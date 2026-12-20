@@ -5,7 +5,7 @@ use pango::Alignment::{Center, Left, Right};
 use pango::Weight::{Normal, Semibold};
 use pango::{EllipsizeMode, WrapMode};
 
-use super::{ImageKey, Mode, Picker, Status, Step, View, clipboard::Clip, vault};
+use super::{ImageKey, Mode, Picker, Status, Step, View, clipboard::Clip};
 use crate::ui::{
   ACCENT, DIM, ERROR, TEXT, color, edge_mask, fill_round, label, label_lines, picture, round,
   search_symbol, text_layout,
@@ -13,8 +13,6 @@ use crate::ui::{
 
 pub const RADIUS: f64 = 14.0;
 pub(super) const ICON: i32 = 36;
-/// Favicons sit inset on a light tile so dark logos stay visible on the dark card.
-pub(super) const FAVICON: i32 = 26;
 const WIDTH: i32 = 520;
 const PAD: i32 = 12;
 const FIELD: i32 = 50;
@@ -253,16 +251,12 @@ pub fn paint(cr: &Context, picker: &Picker, opacity: f64) -> cairo::Result<()> {
     message(cr, &card, error, ERROR);
   } else if view.matches.is_empty() {
     let searching = !view.query.is_empty();
-    let text = match (&view.step, view.mode) {
-      _ if view.status == Status::Unlocking => "Unlocking…",
+    let text = match view.mode {
       _ if view.status != Status::Ready => "Loading…",
-      (Step::Actions(..), _) => "No matching actions",
-      (_, Mode::Apps) if searching => "No matching applications",
-      (_, Mode::Apps) => "No applications found",
-      (_, Mode::Clipboard) if !picker.clips.is_empty() => "No matching entries",
-      (_, Mode::Clipboard) => "Clipboard history is empty",
-      (_, Mode::Passwords) if !picker.logins.is_empty() => "No matching entries",
-      (_, Mode::Passwords) => "The vault is empty",
+      Mode::Apps if searching => "No matching applications",
+      Mode::Apps => "No applications found",
+      Mode::Clipboard if !picker.clips.is_empty() => "No matching entries",
+      Mode::Clipboard => "Clipboard history is empty",
     };
     message(cr, &card, text, DIM);
   } else {
@@ -295,16 +289,14 @@ fn search_field(cr: &Context, view: &View, card: &Card) -> cairo::Result<()> {
     pangocairo::functions::show_layout(cr, &layout);
     right -= 12;
   }
-  let placeholder = match (&view.step, view.mode) {
-    (Step::Actions(login, ..), _) => format!("Choose an action for {}", login.name),
-    (_, Mode::Apps) => "Search applications".into(),
-    (_, Mode::Clipboard) => "Search clipboard".into(),
-    (_, Mode::Passwords) => "Search passwords".into(),
+  let placeholder = match view.mode {
+    Mode::Apps => "Search applications",
+    Mode::Clipboard => "Search clipboard",
   };
   let empty = view.query.is_empty();
   let layout = text_layout(
     cr,
-    if empty { &placeholder } else { &view.query },
+    if empty { placeholder } else { &view.query },
     16,
     Normal,
   );
@@ -360,19 +352,6 @@ fn message_at(cr: &Context, card: &Card, text: &str, offset: i32, lines: i32) {
     Center,
     lines,
   );
-}
-
-fn lock_symbol(cr: &Context, x: i32, y: i32) -> cairo::Result<()> {
-  let (x, y) = (f64::from(x), f64::from(y));
-  cr.set_line_width(1.45);
-  cr.new_sub_path();
-  cr.arc(x, y - 2.5, 3.2, std::f64::consts::PI, 0.0);
-  cr.line_to(x + 3.2, y);
-  cr.move_to(x - 3.2, y);
-  cr.line_to(x - 3.2, y - 2.5);
-  cr.stroke()?;
-  round(cr, x as i32 - 5, y as i32 - 1, 10, 8, 2.0);
-  cr.fill()
 }
 
 /// Three short lines standing for a text entry.
@@ -459,27 +438,8 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
     let slot = (text_x, y + (height - ICON) / 2);
     let label_x = text_x + ICON + 12;
     let text_rect = |x| (x, y, left + width - ROW_PAD - x, height);
-    match (&view.step, view.mode) {
-      (Step::Actions(..), _) => {
-        // Alt with the number also runs the action from the password list.
-        color(cr, DIM, 1.0);
-        label(
-          cr,
-          &format!("Alt+{}", index + 1),
-          (text_x, y + height / 2 - 8, left + width - ROW_PAD - text_x),
-          13,
-          Normal,
-          Right,
-        );
-        entry(
-          cr,
-          vault::ACTIONS[index].1,
-          None,
-          text_rect(text_x),
-          (16, selected),
-        );
-      }
-      (_, Mode::Apps) => {
+    match view.mode {
+      Mode::Apps => {
         let app = &picker.apps[index];
         let icon = app
           .icon
@@ -505,7 +465,7 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
           (16, selected),
         );
       }
-      (_, Mode::Clipboard) => {
+      Mode::Clipboard => {
         compact(
           cr,
           picker,
@@ -513,35 +473,6 @@ fn list(cr: &Context, picker: &Picker, view: &View, card: &Card) -> cairo::Resul
           text_rect(text_x),
           selected,
         )?;
-      }
-      (_, Mode::Passwords) => {
-        let login = &picker.logins[index];
-        round(cr, slot.0, slot.1, ICON, ICON, 6.0);
-        match login
-          .host
-          .as_ref()
-          .and_then(|host| picker.favicons.get(host))
-        {
-          Some(icon) => {
-            color(cr, TEXT, 0.92);
-            cr.fill()?;
-            let inset = (ICON - FAVICON) / 2;
-            fit(
-              cr,
-              icon,
-              (slot.0 + inset, slot.1 + inset, FAVICON, FAVICON),
-              0.0,
-            )?;
-          }
-          None => {
-            color(cr, 0x313244, 1.0);
-            cr.fill()?;
-            color(cr, DIM, 0.8);
-            lock_symbol(cr, slot.0 + ICON / 2, slot.1 + ICON / 2 - 1)?;
-          }
-        }
-        let user = Some(login.user.as_str()).filter(|user| !user.is_empty());
-        entry(cr, &login.name, user, text_rect(label_x), (16, selected));
       }
     }
   }

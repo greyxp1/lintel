@@ -328,7 +328,7 @@ impl Services {
             let Some(mode) = Mode::parse(&name) else {
               invocation.return_dbus_error(
                 "org.freedesktop.DBus.Error.InvalidArgs",
-                "Expected apps, clipboard or passwords",
+                "Expected apps or clipboard",
               );
               return;
             };

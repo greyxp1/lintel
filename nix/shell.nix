@@ -16,7 +16,6 @@
   pulseaudio,
   wireplumber,
   wl-clipboard,
-  wtype,
   pkg-config,
   rustPlatform,
   xdg-utils,
@@ -45,8 +44,7 @@
       }}/share/applications/*.desktop "$out/share/applications/"
     '';
     postFixup = ''
-      wrapProgram "$out/bin/lintel" --prefix PATH : "${lib.makeBinPath [curl gh gpu-screen-recorder pipewire pulseaudio wireplumber wl-clipboard wtype xdg-utils]}"
-      ln -s lintel "$out/bin/lintel-pinentry"
+      wrapProgram "$out/bin/lintel" --prefix PATH : "${lib.makeBinPath [curl gh gpu-screen-recorder pipewire pulseaudio wireplumber wl-clipboard xdg-utils]}"
     '';
     meta.mainProgram = "lintel";
   }

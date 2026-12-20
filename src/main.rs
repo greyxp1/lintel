@@ -6,7 +6,6 @@ mod line;
 mod mail;
 mod media;
 mod picker;
-mod pinentry;
 mod process;
 mod recognition;
 mod recording;
@@ -43,13 +42,13 @@ Usage: lintel [OPTIONS]
        lintel toggle-audio
        lintel volume up|down
        lintel record toggle|replay
-       lintel picker apps|clipboard|passwords [--search QUERY]
+       lintel picker apps|clipboard [--search QUERY]
 
 Options:
   --playlist NAME=ID     Pin a YouTube Music playlist (repeatable)
-  --mail ADDRESS         Sync a Gmail inbox using its rbw app password
+  --mail ADDRESS         Sync a Gmail inbox
   --mail-password-file PATH
-                         Read the Gmail app password from PATH instead of rbw
+                         Read the Gmail app password from PATH
   --recording-config PATH
                          Enable screen recording and replay with JSON settings
   -h, --help             Show help";
@@ -64,12 +63,6 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-  if std::env::args_os()
-    .next()
-    .is_some_and(|name| name.as_encoded_bytes().ends_with(b"lintel-pinentry"))
-  {
-    return pinentry::run();
-  }
   let mut args = std::env::args().skip(1).peekable();
   if args.peek().is_some_and(|arg| arg == "music") {
     let args = args.skip(1).collect::<Vec<_>>();
@@ -115,8 +108,8 @@ fn run() -> Result<()> {
     return services::shell_call(method, None);
   }
   if args.peek().is_some_and(|arg| arg == "picker") {
-    let mode = args.nth(1).ok_or("expected apps, clipboard or passwords")?;
-    picker::Mode::parse(&mode).ok_or("expected apps, clipboard or passwords")?;
+    let mode = args.nth(1).ok_or("expected apps or clipboard")?;
+    picker::Mode::parse(&mode).ok_or("expected apps or clipboard")?;
     let search = match (args.next().as_deref(), args.next()) {
       (None, _) => String::new(),
       (Some("--search"), Some(search)) if args.next().is_none() => search,
@@ -152,6 +145,12 @@ fn run() -> Result<()> {
     }
   }
 
+  let mail = match (mail, mail_password_file) {
+    (Some(email), Some(password_file)) => Some((email, password_file)),
+    (Some(_), None) => return Err("--mail requires --mail-password-file".into()),
+    (None, _) => None,
+  };
+
   let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is required")?;
   let main_loop = MainLoop::new(None, false);
   let model = Rc::new(RefCell::new(Model::default()));
@@ -177,8 +176,8 @@ fn run() -> Result<()> {
   let services = Services::connect(model.clone(), refresh.clone())?;
   github::watch(services.clone());
   let calendar = calendar::watch(model.clone(), refresh.clone());
-  if let Some(email) = mail {
-    mail::watch(services.clone(), email, mail_password_file);
+  if let Some((email, password_file)) = mail {
+    mail::watch(services.clone(), email, password_file);
   }
 
   let (router, route_updates, route_worker) = audio::route_worker();

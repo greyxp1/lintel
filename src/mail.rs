@@ -8,7 +8,6 @@ use gio::glib;
 use serde::{Deserialize, Serialize};
 
 use crate::inbox::{self, Event};
-use crate::picker::vault;
 use crate::services::Services;
 use crate::state;
 use crate::ui::NoticeSection;
@@ -31,28 +30,24 @@ struct State {
   unsaved: bool,
 }
 
-pub fn watch(services: Rc<Services>, email: String, password_file: Option<PathBuf>) {
+pub fn watch(services: Rc<Services>, email: String, password_file: PathBuf) {
   inbox::watch(
     services,
     PREFIX,
     "mail.google.com",
     NoticeSection::Email,
     move |send| {
-      poll(&email, password_file.as_deref(), send);
+      poll(&email, &password_file, send);
     },
   );
 }
 
-fn poll(email: &str, password_file: Option<&Path>, send: &async_channel::Sender<Event>) {
+fn poll(email: &str, password_file: &Path, send: &async_channel::Sender<Event>) {
   let mut state = state::load::<State>("mail.json");
   // Messages already shown in Lintel, whose headers need no new fetch.
   let mut shown = HashSet::<u32>::new();
   let mut poll_delay = inbox::poll_delay("Mail", Duration::from_secs(MIN_INTERVAL));
   loop {
-    if password_file.is_none() && !vault::unlocked() {
-      thread::sleep(Duration::from_secs(MIN_INTERVAL));
-      continue;
-    }
     let delay = match sync(email, password_file, &mut state, &mut shown, send) {
       Ok(true) => Ok(Duration::from_secs(MIN_INTERVAL)),
       Ok(false) => return,
@@ -65,7 +60,7 @@ fn poll(email: &str, password_file: Option<&Path>, send: &async_channel::Sender<
 /// Mirrors the unread inbox once, returning false when Lintel stopped listening.
 fn sync(
   email: &str,
-  password_file: Option<&Path>,
+  password_file: &Path,
   state: &mut Option<State>,
   shown: &mut HashSet<u32>,
   send: &async_channel::Sender<Event>,
@@ -163,32 +158,12 @@ fn sync(
 }
 
 /// Builds the curl config lines that sign in, keeping the app password off the command line.
-fn login(email: &str, password_file: Option<&Path>) -> Result<String, String> {
-  let password = match password_file {
-    Some(path) => std::fs::read_to_string(path)
-      .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
-    None => {
-      let output = inbox::run(
-        "rbw",
-        &[
-          "get",
-          "--field",
-          "App Password",
-          "accounts.google.com",
-          email,
-        ],
-        &[],
-        None,
-      )?;
-      String::from_utf8_lossy(&crate::process::stdout("rbw", output)?).into_owned()
-    }
-  };
+fn login(email: &str, password_file: &Path) -> Result<String, String> {
+  let password = std::fs::read_to_string(password_file)
+    .map_err(|error| format!("cannot read {}: {error}", password_file.display()))?;
   let password = password.trim_end_matches(['\r', '\n']);
   if password.is_empty() || password.contains(['\n', '\r']) {
-    return Err(match password_file {
-      Some(path) => format!("{} holds no app password", path.display()),
-      None => "rbw returned no app password".to_owned(),
-    });
+    return Err(format!("{} holds no app password", password_file.display()));
   }
   Ok(format!(
     "user = {}\nurl = {}\n",

@@ -61,12 +61,12 @@ in {
     mail = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Gmail address whose unread inbox is synced with the Email tab, signing in with the `App Password` field of its `accounts.google.com` rbw entry.";
+      description = "Gmail address whose unread inbox is synced with the Email tab, signing in with the app password in {option}`mailPasswordFile`.";
     };
     mailPasswordFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "File holding the Gmail app password, read instead of rbw so mail syncs while the vault is locked.";
+      description = "File holding the Gmail app password.";
     };
     recording =
       {
@@ -96,6 +96,12 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.mail == null || cfg.mailPasswordFile != null;
+        message = "services.lintel.mail requires services.lintel.mailPasswordFile.";
+      }
+    ];
     environment.systemPackages = [cfg.package];
     xdg.portal.enable = lib.mkIf capturing true;
     systemd.user.services.lintel = {

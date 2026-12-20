@@ -342,12 +342,7 @@ impl Desktop {
   }
 
   fn close_picker(&mut self) {
-    if self.picker.take().is_some()
-      && let Some(session) = self.model.borrow().picker.pending_unmap()
-    {
-      // Typing into the focused window waits until the compositor has processed the unmap.
-      self.conn.display().sync(&self.qh, Unmapped(session));
-    }
+    self.picker = None;
     self.picker_keyboard_focus = false;
     self.repeated_key = None;
     self.target = self.target.filter(|&target| target != Layer::Picker);
@@ -1317,21 +1312,6 @@ impl Dispatch<wl_callback::WlCallback, Layer> for Desktop {
       }
       _ => {}
     }
-  }
-}
-
-struct Unmapped(u64);
-
-impl Dispatch<wl_callback::WlCallback, Unmapped> for Desktop {
-  fn event(
-    state: &mut Self,
-    _: &wl_callback::WlCallback,
-    _: wl_callback::Event,
-    unmapped: &Unmapped,
-    _: &Connection,
-    _: &QueueHandle<Self>,
-  ) {
-    state.model.borrow_mut().picker.unmapped(unmapped.0);
   }
 }
 
