@@ -729,7 +729,7 @@ impl Model {
   }
 
   pub fn timeline_animating(&self) -> bool {
-    self.signed_in && self.confirmation.is_none() && self.track.progressing_since.is_some()
+    self.wide_music() && self.confirmation.is_none() && self.track.progressing_since.is_some()
   }
 
   pub fn set_streams(&mut self, streams: Vec<Stream>) -> bool {
