@@ -4382,18 +4382,18 @@ fn paint_panel(cr: &Context, model: &Model) -> cairo::Result<()> {
     {
       return paint_music_confirmation(cr, model, pending);
     }
-    if !model.library_checked && model.playlist_error.is_none() {
-      label(
-        cr,
-        "Loading library…",
-        (left, PANEL_Y + 21, PANEL_WIDTH - 24),
-        14,
-        Semibold,
-        Center,
-      );
-      return Ok(());
-    }
     if !model.wide_music() {
+      if !model.library_checked && model.playlist_error.is_none() {
+        label(
+          cr,
+          "Loading library…",
+          (left, PANEL_Y + 21, PANEL_WIDTH - 24),
+          14,
+          Semibold,
+          Center,
+        );
+        return Ok(());
+      }
       let width = model.sign_in_width();
       round(cr, SIGN_IN_X, SIGN_IN_Y, width, SIGN_IN_BUTTON_HEIGHT, 9.0);
       color(cr, ACCENT, 0.14 + 0.18 * model.sign_in_hover.opacity());
