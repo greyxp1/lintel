@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use rustix::io::Errno;
@@ -377,6 +377,7 @@ pub fn step_output(step: i32) -> io::Result<Volume> {
 
 pub enum Route {
   Update { enabled: bool, revision: u64 },
+  Lost(u64),
   Stop,
 }
 
@@ -386,22 +387,35 @@ pub struct RouteStatus {
   pub error: Option<String>,
 }
 
+const CONNECT_RETRIES: u8 = 12;
+const RECONNECT_RETRIES: u8 = 20;
+const RETRY_DELAY: Duration = Duration::from_millis(275);
+
 pub fn route_worker() -> (
   Sender<Route>,
   async_channel::Receiver<RouteStatus>,
   thread::JoinHandle<()>,
 ) {
   let (send, receive) = mpsc::channel();
+  let notify = send.clone();
   let (report, updates) = async_channel::bounded(1);
   let worker = thread::spawn(move || {
     let mut links = Vec::new();
+    let mut watcher: Option<AudioHelper> = None;
     let mut active = None;
     let mut retry: u8 = 0;
+    let mut generation: u64 = 0;
+    let mut next_attempt: Option<Instant> = None;
+    let reset =
+      |links: &mut Vec<MusicLink>, watcher: &mut Option<AudioHelper>, generation: &mut u64| {
+        *generation = generation.wrapping_add(1);
+        links.clear();
+        *watcher = None;
+      };
     loop {
-      let route = if retry == 0 {
-        receive.recv().map_err(Into::into)
-      } else {
-        receive.recv_timeout(Duration::from_millis(275))
+      let route = match next_attempt {
+        None => receive.recv().map_err(Into::into),
+        Some(at) => receive.recv_timeout(at.saturating_duration_since(Instant::now())),
       };
       match route {
         Ok(Route::Stop) | Err(RecvTimeoutError::Disconnected) => return,
@@ -410,38 +424,78 @@ pub fn route_worker() -> (
           revision,
         }) => {
           retry = 0;
+          next_attempt = None;
           active = None;
-          links.clear();
+          reset(&mut links, &mut watcher, &mut generation);
           let _ = report.force_send(RouteStatus {
             enabled: false,
             revision,
             error: None,
           });
+          continue;
         }
         Ok(Route::Update {
           enabled: true,
           revision,
         }) => {
           active = Some(revision);
-          retry = 12;
+          retry = CONNECT_RETRIES;
+          next_attempt = None;
         }
-        Err(RecvTimeoutError::Timeout) => {}
+        Ok(Route::Lost(lost)) => {
+          if active.is_none() || lost != generation {
+            continue;
+          }
+          if retry == 0 {
+            reset(&mut links, &mut watcher, &mut generation);
+            retry = RECONNECT_RETRIES;
+            next_attempt = None;
+          } else {
+            if watcher.as_mut().is_some_and(AudioHelper::exited) {
+              reset(&mut links, &mut watcher, &mut generation);
+            }
+            continue;
+          }
+        }
+        Err(RecvTimeoutError::Timeout) => {
+          next_attempt = None;
+        }
       }
       if let Some(revision) = active {
-        match sync_links(&mut links) {
+        if watcher.is_none()
+          && let Ok(helper) = AudioHelper::pipewire_monitor()
+        {
+          watcher = Some(helper.watch_exit(notify.clone(), generation));
+        }
+        match sync_links(&mut links, &notify, generation) {
           Ok(true) => {
+            if watcher.is_none()
+              && let Ok(helper) = AudioHelper::pipewire_monitor()
+            {
+              watcher = Some(helper.watch_exit(notify.clone(), generation));
+            }
             let _ = report.force_send(RouteStatus {
               enabled: true,
               revision,
               error: None,
             });
             retry = 0;
+            next_attempt = None;
           }
-          Ok(false) if retry > 1 => retry -= 1,
+          Ok(false) if retry > 1 => {
+            retry -= 1;
+            next_attempt = Some(Instant::now() + RETRY_DELAY);
+          }
+          Err(_) if retry > 1 => {
+            reset(&mut links, &mut watcher, &mut generation);
+            retry -= 1;
+            next_attempt = Some(Instant::now() + RETRY_DELAY);
+          }
           failed => {
-            links.clear();
+            reset(&mut links, &mut watcher, &mut generation);
             active = None;
             retry = 0;
+            next_attempt = None;
             let error = failed.map_or_else(
               |error| error.to_string(),
               |_| "Music microphone ports did not connect".into(),
@@ -546,6 +600,25 @@ impl AudioHelper {
     Ok((helper, gio::DataInputStream::new(&stream)))
   }
 
+  /// Connects to PipeWire and exits when the daemon disconnects, since `pw-link --monitor`
+  /// stays alive across PipeWire restarts without re-establishing links.
+  fn pipewire_monitor() -> io::Result<Self> {
+    let mut command = Command::new("pw-mon");
+    command
+      .args(["--no-colors", "--hide-props", "--hide-params"])
+      .stderr(Stdio::null());
+    Self::spawn(command, Stdio::piped())
+  }
+
+  fn watch_exit(mut self, notify: Sender<Route>, generation: u64) -> Self {
+    let mut stdout = self.0.stdout.take().expect("piped stdout");
+    thread::spawn(move || {
+      let _ = io::copy(&mut stdout, &mut io::sink());
+      let _ = notify.send(Route::Lost(generation));
+    });
+    self
+  }
+
   pub fn exited(&mut self) -> bool {
     self.0.try_wait().is_ok_and(|status| status.is_some())
   }
@@ -566,7 +639,7 @@ impl Drop for AudioHelper {
 }
 
 impl MusicLink {
-  fn connect(ports: (u64, u64)) -> io::Result<Self> {
+  fn connect(ports: (u64, u64), notify: Sender<Route>, generation: u64) -> io::Result<Self> {
     let mut command = Command::new("pw-link");
     command.args([
       "--monitor",
@@ -576,12 +649,16 @@ impl MusicLink {
     ]);
     Ok(Self {
       ports,
-      helper: AudioHelper::spawn(command, Stdio::null())?,
+      helper: AudioHelper::spawn(command, Stdio::piped())?.watch_exit(notify, generation),
     })
   }
 }
 
-fn sync_links(links: &mut Vec<MusicLink>) -> io::Result<bool> {
+fn sync_links(
+  links: &mut Vec<MusicLink>,
+  notify: &Sender<Route>,
+  generation: u64,
+) -> io::Result<bool> {
   let objects = graph()?;
   let sink = find_node(&objects, SEND_CAPTURE)
     .and_then(id)
@@ -624,7 +701,7 @@ fn sync_links(links: &mut Vec<MusicLink>) -> io::Result<bool> {
           return Err(io::Error::other("Could not send music to the microphone"));
         }
       } else {
-        links.push(MusicLink::connect(ports)?);
+        links.push(MusicLink::connect(ports, notify.clone(), generation)?);
       }
     }
   }
