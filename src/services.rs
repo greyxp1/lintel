@@ -858,7 +858,9 @@ impl Services {
       None::<&Cancellable>,
       move |reply| {
         let Ok(reply) = reply else { return };
-        let props: HashMap<String, Variant> = reply.child_get(0);
+        let Some((props,)) = reply.get::<(HashMap<String, Variant>,)>() else {
+          return;
+        };
         if !shell
           .items
           .borrow()
@@ -881,7 +883,7 @@ impl Services {
             .filter(|title| descriptive_tray_title(title))
             .or_else(|| {
               let tooltip = props.get("ToolTip")?;
-              (tooltip.n_children() == 4)
+              (tooltip.is_container() && tooltip.n_children() == 4)
                 .then(|| tooltip.child_value(2).get::<String>())
                 .flatten()
                 .filter(|title| descriptive_tray_title(title))
