@@ -1,4 +1,4 @@
-use super::{Client, Result, Song, Value, art, find, items, json, signed_in, song, string, title};
+use super::{Client, Result, Song, Value, art, find, items, json, song, string, title};
 
 #[derive(Clone, PartialEq)]
 pub enum Source {
@@ -157,19 +157,8 @@ impl Page {
   }
 }
 
-fn client() -> Result<Client> {
-  if signed_in() {
-    Client::open(false)
-  } else {
-    Ok(Client {
-      auth: Value::Null,
-      _lock: None,
-    })
-  }
-}
-
 pub fn load(source: &Source, next: Option<&str>) -> Result<Page> {
-  let client = client()?;
+  let client = Client::public()?;
   let (api, mut body) = match source {
     Source::Search(query) => ("search", json!({"query":query})),
     Source::Browse(id) => ("browse", json!({"browseId":id})),
@@ -245,7 +234,7 @@ pub fn load(source: &Source, next: Option<&str>) -> Result<Page> {
 }
 
 pub fn playlist_tracks(id: &str) -> Result<Vec<Song>> {
-  let client = client()?;
+  let client = Client::public()?;
   Ok(client.playlist(id, false)?.songs)
 }
 

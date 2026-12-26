@@ -173,6 +173,17 @@ pub struct Client {
 }
 
 impl Client {
+  pub fn public() -> Result<Self> {
+    if signed_in() {
+      Self::open(false)
+    } else {
+      Ok(Self {
+        auth: Value::Null,
+        _lock: None,
+      })
+    }
+  }
+
   pub fn open(write: bool) -> Result<Self> {
     let browser = config("youtube-browser.json");
     let guard = lock(write || !browser.is_file())?;

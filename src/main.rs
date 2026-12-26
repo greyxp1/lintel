@@ -1253,6 +1253,9 @@ impl Display {
 
 fn fetch_lyrics(display: &Rc<Display>) {
   let mut state = display.model.borrow_mut();
+  if !state.signed_in && !state.wide_music() {
+    return;
+  }
   let song = state.track.id.clone();
   if song.is_empty() {
     state.lyrics_id.clear();
@@ -1324,9 +1327,7 @@ fn open_music(display: &Rc<Display>, sign_in: bool) {
   }
   fetch_art(display);
   fetch_small_covers(display);
-  if display.model.borrow().signed_in {
-    fetch_lyrics(display);
-  }
+  fetch_lyrics(display);
   if !display.model.borrow().track.playing {
     refresh_active(display);
   }
@@ -1397,9 +1398,7 @@ fn open_music(display: &Rc<Display>, sign_in: bool) {
       drop(state);
       fetch_art(&display);
       fetch_small_covers(&display);
-      if display.model.borrow().signed_in {
-        fetch_lyrics(&display);
-      }
+      fetch_lyrics(&display);
       display.refresh();
     },
   );

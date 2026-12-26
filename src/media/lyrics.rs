@@ -264,7 +264,7 @@ fn external(title: &str, artist: &str, duration: f64) -> Option<Lyrics> {
 }
 
 fn youtube(id: &str, mobile: bool) -> Result<Option<Lyrics>> {
-  let client = Client::open(false)?;
+  let client = Client::public()?;
   let next = client.api(
     "next",
     json!({
@@ -352,7 +352,12 @@ pub fn lyrics(id: &str, title: &str, artist: &str, duration: f64) -> Result<Opti
     let reply = if external.as_ref().is_some_and(|l| !l.lines.is_empty()) {
       external
     } else {
-      youtube(id, !title.is_empty())?.or(external)
+      match youtube(id, !title.is_empty()) {
+        Ok(Some(lyrics)) => Some(lyrics),
+        Ok(None) => external,
+        Err(_) if external.is_some() => external,
+        Err(error) => return Err(error),
+      }
     };
     if use_cache {
       let word = reply
