@@ -134,10 +134,11 @@ pub fn streams(player: u32, graph: Option<&[Value]>) -> Vec<Stream> {
           channel["value_percent"]
             .as_str()?
             .trim_end_matches('%')
-            .parse()
+            .parse::<u32>()
             .ok()
         })
-        .max()?;
+        .max()?
+        .min(u32::from(u8::MAX)) as u8;
       let icon = properties["application.icon_name"]
         .as_str()
         .or_else(|| properties["application.id"].as_str())
