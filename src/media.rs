@@ -40,6 +40,7 @@ pub struct Track {
   pub playing: bool,
   pub at_end: bool,
   pub player_pid: u32,
+  pub error: Option<String>,
 }
 
 impl Track {

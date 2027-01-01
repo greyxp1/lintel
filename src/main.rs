@@ -787,6 +787,9 @@ async fn watch_tracks(
         revision: state.mic_revision,
       });
     }
+    if state.track.error != next.error {
+      state.playlist_error.clone_from(&next.error);
+    }
     state.update_track(next);
     let expanded = state.panel == Panel::Music;
     let art_changed = previous_art != state.cover_url();

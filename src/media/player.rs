@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{
   QueueSong, Song, Track, shuffle,
-  stream::{self, Stream},
+  stream::{self, Stream, Unavailable},
 };
 use crate::{Result, state};
 
@@ -79,6 +79,8 @@ pub(super) struct Player {
   updates: async_channel::Sender<Track>,
   generation: u64,
   failures: usize,
+  /// The last position sent to the output, which unlike the track clock stops during a stall.
+  heard: f64,
   current: Option<(String, Arc<Stream>)>,
   next: Option<(String, Arc<Stream>)>,
 }
@@ -100,6 +102,7 @@ pub fn subscribe_tracks() -> async_channel::Receiver<Track> {
     updates,
     generation: 0,
     failures: 0,
+    heard: 0.,
     current: None,
     next: None,
   };
@@ -160,6 +163,8 @@ impl Player {
     let generation = self.generation;
     self.track.position = position.max(0.);
     self.track.progressing_since = None;
+    self.track.error = None;
+    self.heard = self.track.position;
     self.publish();
     self.save();
     if self.track.playing {
@@ -176,20 +181,19 @@ impl Player {
       };
       thread::spawn(move || {
         let mut result = play(generation, &id, position, stream);
-        if result.is_err() {
+        if result.as_ref().is_err_and(|e| !e.is::<Unavailable>()) {
           let mut p = player();
           if p.generation != generation {
             return;
           }
           // A loaded stream can expire. Resolve it once more at the last position.
-          if p.current.take().is_some() {
-            let at = p.track.elapsed();
-            p.track.position = at;
-            p.track.progressing_since = None;
-            p.publish();
-            drop(p);
-            result = play(generation, &id, at, None);
-          }
+          p.current = None;
+          let at = p.heard;
+          p.track.position = at;
+          p.track.progressing_since = None;
+          p.publish();
+          drop(p);
+          result = play(generation, &id, at, None);
         }
         let mut p = player();
         if p.generation != generation {
@@ -198,17 +202,23 @@ impl Player {
         if let Err(e) = result {
           eprintln!("Music playback: {e}");
           p.current = None;
-          p.failures += 1;
-          if p.failures < p.session.songs.len().min(5)
-            && (p.session.index + 1 < p.session.songs.len() || p.session.repeat != 0)
-          {
-            p.advance(false);
-            return;
+          // Other errors would affect the next song too, so they must not use up the queue.
+          if e.is::<Unavailable>() {
+            p.failures += 1;
+            if p.failures < p.session.songs.len().min(5)
+              && (p.session.index + 1 < p.session.songs.len() || p.session.repeat != 0)
+            {
+              p.advance(false);
+              return;
+            }
           }
           p.failures = 0;
           p.track.playing = false;
-          let at = p.track.elapsed();
-          p.restart(at);
+          p.track.position = p.heard;
+          p.track.progressing_since = None;
+          p.track.error = Some(e.to_string());
+          p.publish();
+          p.save();
         } else {
           p.failures = 0;
           p.advance(true);
@@ -368,6 +378,7 @@ fn play(generation: u64, id: &str, position: f64, cached: Option<Arc<Stream>>) -
     if p.generation != generation {
       return None;
     }
+    p.heard = position;
     if first || (p.track.elapsed() - position).abs() > 0.25 {
       p.track.position = position;
       p.track.progressing_since = Some(Instant::now());

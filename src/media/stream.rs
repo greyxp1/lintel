@@ -21,6 +21,26 @@ use crate::{Result, audio};
 
 // Same direct WebM client and loudness target as yt-music-player v0.3.0.
 const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+/// A refusal specific to one track, which retrying cannot fix.
+#[derive(Debug)]
+pub struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    write!(f, "Cannot play track: {}", self.0)
+  }
+}
+
+impl std::error::Error for Unavailable {}
+
+struct Source {
+  url: String,
+  size: u64,
+  duration: f64,
+  gain: f32,
+}
+
 pub struct Stream {
   pub duration: f64,
   gain: f32,
@@ -36,8 +56,8 @@ struct Buffer {
   error: Option<String>,
 }
 
-impl Stream {
-  pub fn open(id: &str) -> Result<Arc<Self>> {
+impl Source {
+  fn resolve(id: &str) -> Result<Self> {
     let mut client = json!({
       "clientName": "VISIONOS", "clientVersion": "1.02", "hl": "en", "userAgent": AGENT,
       "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
@@ -73,7 +93,12 @@ impl Stream {
         headers.push(format!("X-Goog-Visitor-Id: {visitor}"));
         continue;
       }
-      return Err(format!("Cannot play track: {}", string(&status["reason"])).into());
+      let reason = string(&status["reason"]);
+      // YouTube asks for a sign-in on every track from an address it takes for a bot.
+      if status["status"] == "LOGIN_REQUIRED" && !reason.contains("your age") {
+        return Err(format!("Cannot play music: {reason}").into());
+      }
+      return Err(Unavailable(reason.into()).into());
     }
     let format = items(&reply["streamingData"]["adaptiveFormats"])
       .filter(|f| {
@@ -91,8 +116,7 @@ impl Stream {
           f["bitrate"].as_u64().max(f["averageBitrate"].as_u64()),
         )
       })
-      .ok_or("No direct Opus audio available")?;
-    let url = string(&format["url"]).to_owned();
+      .ok_or_else(|| Unavailable("No direct Opus audio available".into()))?;
     let config = &reply["playerConfig"]["audioConfig"];
     let db = |v: &Value| v.as_f64().filter(|d| *d != 0.);
     let loudness = db(&format["loudnessDb"])
@@ -103,17 +127,30 @@ impl Stream {
         )
       })
       .unwrap_or_default();
-    let stream = Arc::new(Self {
+    Ok(Self {
+      url: string(&format["url"]).into(),
       duration: string(&format["approxDurationMs"]).parse::<u64>()? as f64 / 1000.,
       size: string(&format["contentLength"]).parse()?,
       gain: 10f32.powf(-(loudness as f32 + 6.) / 20.).clamp(0.1, 1.42),
+    })
+  }
+}
+
+impl Stream {
+  pub fn open(id: &str) -> Result<Arc<Self>> {
+    let source = Source::resolve(id)?;
+    let stream = Arc::new(Self {
+      duration: source.duration,
+      size: source.size,
+      gain: source.gain,
       file: tempfile::tempfile()?,
       data: Mutex::default(),
       ready: Condvar::new(),
     });
     let download = stream.clone();
+    let id = id.to_owned();
     thread::spawn(move || {
-      if let Err(e) = download.download(&url) {
+      if let Err(e) = download.download(&id, source.url) {
         download.data.lock().unwrap().error = Some(e.to_string());
         download.ready.notify_all();
       }
@@ -121,7 +158,26 @@ impl Stream {
     Ok(stream)
   }
 
-  fn download(self: &Arc<Self>, url: &str) -> Result<()> {
+  fn download(self: &Arc<Self>, id: &str, mut url: String) -> Result<()> {
+    let mut tries = 1;
+    // Some URLs are refused after the first chunk, which a newly resolved one fixes.
+    while let Err(e) = self.fetch(&url) {
+      if tries == 6 || Arc::strong_count(self) == 1 {
+        return Err(e);
+      }
+      eprintln!("Music download attempt {tries} for {id}: {e}");
+      tries += 1;
+      let source = Source::resolve(id)?;
+      if source.size != self.size {
+        return Err(e);
+      }
+      url = source.url;
+    }
+    Ok(())
+  }
+
+  /// Downloads what is still missing.
+  fn fetch(self: &Arc<Self>, url: &str) -> Result<()> {
     let mut http = Easy::new();
     http.url(url)?;
     http.useragent(AGENT)?;
@@ -129,7 +185,7 @@ impl Stream {
     http.connect_timeout(Duration::from_secs(8))?;
     http.low_speed_limit(1000)?;
     http.low_speed_time(Duration::from_secs(10))?;
-    let mut pos = 0;
+    let mut pos = self.data.lock().unwrap().length;
     while pos < self.size {
       let end = (pos + 4 * 1024 * 1024).min(self.size);
       http.range(&format!("{pos}-{}", end - 1))?;
