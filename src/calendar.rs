@@ -366,21 +366,37 @@ fn list<T: DeserializeOwned>(tool: &str, mut arguments: Value) -> Result<Vec<T>,
   Err(format!("{tool} returned too many pages"))
 }
 
-/// Sends one tool call to Sunlith over plain HTTP, which Tailscale already encrypts.
+/// Sends one MCP tool call to Sunlith over plain HTTP, which Tailscale already encrypts.
 fn call<T: DeserializeOwned>(tool: &str, arguments: &Value) -> Result<T, String> {
   #[derive(Deserialize)]
   struct Reply<T> {
-    result: T,
+    result: Output<T>,
   }
-  let body = json!({ "tool": tool, "arguments": arguments }).to_string();
+  #[derive(Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  struct Output<T> {
+    structured_content: T,
+  }
+  let body = json!({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": { "name": tool, "arguments": arguments },
+  })
+  .to_string();
   let client = gio::SocketClient::new();
   client.set_timeout(TIMEOUT_SECONDS);
   let connection = client
     .connect_to_host(HOST, 0, None::<&gio::Cancellable>)
     .map_err(|error| error.to_string())?;
+  // Sunlith refuses names as the host, which protects it from DNS rebinding.
+  let host = connection
+    .remote_address()
+    .map_err(|error| error.to_string())?
+    .to_string();
   // Sunlith closes after one response, and Content-Length below detects truncation.
   let request = format!(
-    "POST /v1/tools HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
     body.len(),
   );
   connection
@@ -418,6 +434,6 @@ fn call<T: DeserializeOwned>(tool: &str, arguments: &Value) -> Result<T, String>
     return Err("the response was truncated".to_owned());
   }
   serde_json::from_slice::<Reply<T>>(body)
-    .map(|reply| reply.result)
+    .map(|reply| reply.result.structured_content)
     .map_err(|error| format!("invalid {tool} response: {error}"))
 }
