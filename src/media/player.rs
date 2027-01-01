@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -79,6 +79,8 @@ pub(super) struct Player {
   updates: async_channel::Sender<Track>,
   generation: u64,
   failures: usize,
+  /// When a song last gave way to the next one by itself.
+  advanced: Option<Instant>,
   /// The last position sent to the output, which unlike the track clock stops during a stall.
   heard: f64,
   current: Option<(String, Arc<Stream>)>,
@@ -102,6 +104,7 @@ pub fn subscribe_tracks() -> async_channel::Receiver<Track> {
     updates,
     generation: 0,
     failures: 0,
+    advanced: None,
     heard: 0.,
     current: None,
     next: None,
@@ -208,6 +211,7 @@ impl Player {
             if p.failures < p.session.songs.len().min(5)
               && (p.session.index + 1 < p.session.songs.len() || p.session.repeat != 0)
             {
+              p.advanced = Some(Instant::now());
               p.advance(false);
               return;
             }
@@ -221,6 +225,7 @@ impl Player {
           p.save();
         } else {
           p.failures = 0;
+          p.advanced = Some(Instant::now());
           p.advance(true);
         }
       });
@@ -254,6 +259,11 @@ impl Player {
         }
         self.restart(0.);
       }
+      // A press just after a song ended was meant for that song.
+      "next"
+        if self
+          .advanced
+          .is_some_and(|at| at.elapsed() < Duration::from_secs(1)) => {}
       "next" => self.advance(false),
       "play" | "pause" | "toggle" | "stop" | "rewind" => {
         let play = matches!(cmd, "play" | "rewind") || cmd == "toggle" && !self.track.playing;
